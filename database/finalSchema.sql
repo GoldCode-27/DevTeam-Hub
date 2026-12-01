@@ -1,5 +1,8 @@
 -- ============================================================================
--- DATABASE CONFIGURATION
+-- DEVTEAM-HUB FINAL DATABASE SCHEMA (22 tables)
+-- Base schema + migration 002 merged into one file. MySQL 8.0+.
+-- Use this file for a fresh database. For an existing database that already
+-- has the base schema, run 002_ui_schema_gaps.sql instead.
 -- ============================================================================
 CREATE DATABASE IF NOT EXISTS devteam_hub
   CHARACTER SET utf8mb4
@@ -13,6 +16,7 @@ SET foreign_key_checks = 0;
 -- ============================================================================
 -- 1. USERS TABLE (NO ROLES - PURE IDENTITY ONLY)
 -- ============================================================================
+DROP TABLE IF EXISTS user_skills;
 DROP TABLE IF EXISTS users;
 CREATE TABLE users (
     id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
@@ -22,15 +26,27 @@ CREATE TABLE users (
     password_hash VARCHAR(255) NOT NULL,                -- Argon2id or Bcrypt hash
     first_name VARCHAR(50) NOT NULL,
     last_name VARCHAR(50) NOT NULL,
+    job_title VARCHAR(100) NULL,                        -- NEW: "Frontend Developer" shown on cards and Live Pulse
     status ENUM('ACTIVE', 'SUSPENDED', 'PENDING_ONBOARDING') NOT NULL DEFAULT 'PENDING_ONBOARDING',
     bio VARCHAR(500) NULL,                              -- Member editable bio
+    current_focus VARCHAR(150) NULL,                    -- NEW: "Working on UI components"
     avatar_url VARCHAR(2048) NULL,                      -- Secure S3/CDN object path
+    social_links JSON NULL,                             -- NEW: {"github":"","linkedin":"","x":""}
     last_active_at DATETIME NULL,                       -- Powers the real-time "Live Pulse" glowing indicator
     created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
 
     INDEX idx_users_status (status),
     INDEX idx_users_pulse (last_active_at)
+) ENGINE=InnoDB;
+
+-- NEW: profile skill chips (React, Node.js, ...)
+CREATE TABLE user_skills (
+    user_id BIGINT UNSIGNED NOT NULL,
+    skill VARCHAR(50) NOT NULL,
+    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (user_id, skill),
+    FOREIGN KEY (user_id) REFERENCES users (id) ON DELETE CASCADE
 ) ENGINE=InnoDB;
 
 -- ============================================================================
@@ -83,6 +99,7 @@ CREATE TABLE sessions (
 -- ============================================================================
 -- 4. TAGS
 -- ============================================================================
+DROP TABLE IF EXISTS task_tags;
 DROP TABLE IF EXISTS tags;
 CREATE TABLE tags (
     id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
@@ -130,6 +147,8 @@ CREATE TABLE resource_tags (
 -- ============================================================================
 -- 6. TASKS (KANBAN BOARD ENGINE)
 -- ============================================================================
+DROP TABLE IF EXISTS subtasks;
+DROP TABLE IF EXISTS task_comments;
 DROP TABLE IF EXISTS tasks;
 CREATE TABLE tasks (
     id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
@@ -138,6 +157,7 @@ CREATE TABLE tasks (
     description LONGTEXT NULL,
     status ENUM('UNDONE', 'IN_PROGRESS', 'COMPLETED') NOT NULL DEFAULT 'UNDONE',
     priority ENUM('LOW', 'MEDIUM', 'HIGH', 'URGENT') NOT NULL DEFAULT 'MEDIUM',
+    is_public BOOLEAN NOT NULL DEFAULT FALSE,           -- NEW: Guests ONLY see is_public = TRUE
     position DECIMAL(10, 4) NOT NULL DEFAULT 65535.0000,-- Fractional indexing: O(1) drag & drop reordering
     due_date DATE NULL,
     assignee_id BIGINT UNSIGNED NULL,                   -- Assigned team member
@@ -150,7 +170,44 @@ CREATE TABLE tasks (
     FOREIGN KEY (created_by) REFERENCES users (id) ON DELETE RESTRICT,
     INDEX idx_tasks_kanban (status, position),
     INDEX idx_tasks_my_work (assignee_id, status),
-    INDEX idx_tasks_due_date (due_date)
+    INDEX idx_tasks_due_date (due_date),
+    INDEX idx_tasks_guest (is_public, created_at DESC)
+) ENGINE=InnoDB;
+
+-- NEW: task tags (#Backend, #API on Kanban cards)
+CREATE TABLE task_tags (
+    task_id BIGINT UNSIGNED NOT NULL,
+    tag_id INT UNSIGNED NOT NULL,
+    PRIMARY KEY (task_id, tag_id),
+    FOREIGN KEY (task_id) REFERENCES tasks (id) ON DELETE CASCADE,
+    FOREIGN KEY (tag_id) REFERENCES tags (id) ON DELETE CASCADE,
+    INDEX idx_task_tags_tag (tag_id)
+) ENGINE=InnoDB;
+
+-- NEW: subtask checklist ("2 / 4")
+CREATE TABLE subtasks (
+    id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+    task_id BIGINT UNSIGNED NOT NULL,
+    title VARCHAR(255) NOT NULL,
+    is_done BOOLEAN NOT NULL DEFAULT FALSE,
+    position DECIMAL(10, 4) NOT NULL DEFAULT 65535.0000,
+    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY (task_id) REFERENCES tasks (id) ON DELETE CASCADE,
+    INDEX idx_subtasks_task (task_id, position)
+) ENGINE=InnoDB;
+
+-- NEW: task comment thread
+CREATE TABLE task_comments (
+    id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+    task_id BIGINT UNSIGNED NOT NULL,
+    author_id BIGINT UNSIGNED NOT NULL,
+    content TEXT NOT NULL,
+    is_edited BOOLEAN NOT NULL DEFAULT FALSE,
+    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+    FOREIGN KEY (task_id) REFERENCES tasks (id) ON DELETE CASCADE,
+    FOREIGN KEY (author_id) REFERENCES users (id) ON DELETE RESTRICT,
+    INDEX idx_task_comments_task (task_id, created_at)
 ) ENGINE=InnoDB;
 
 -- ============================================================================
@@ -179,6 +236,8 @@ CREATE TABLE task_github_events (
 -- ============================================================================
 -- 8. CHATS & MESSAGES (REAL-TIME ENGINE)
 -- ============================================================================
+DROP TABLE IF EXISTS chat_pins;
+DROP TABLE IF EXISTS message_reactions;
 DROP TABLE IF EXISTS messages;
 DROP TABLE IF EXISTS chat_members;
 DROP TABLE IF EXISTS chats;
@@ -220,6 +279,29 @@ CREATE TABLE messages (
     FOREIGN KEY (chat_id) REFERENCES chats (id) ON DELETE CASCADE,
     FOREIGN KEY (sender_id) REFERENCES users (id) ON DELETE RESTRICT,
     INDEX idx_messages_chronology (chat_id, id DESC)
+) ENGINE=InnoDB;
+
+-- NEW: emoji reactions on messages
+CREATE TABLE message_reactions (
+    message_id BIGINT UNSIGNED NOT NULL,
+    user_id BIGINT UNSIGNED NOT NULL,
+    emoji VARCHAR(32) NOT NULL,
+    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (message_id, user_id, emoji),
+    FOREIGN KEY (message_id) REFERENCES messages (id) ON DELETE CASCADE,
+    FOREIGN KEY (user_id) REFERENCES users (id) ON DELETE CASCADE
+) ENGINE=InnoDB;
+
+-- NEW: pinned chat messages
+CREATE TABLE chat_pins (
+    chat_id BIGINT UNSIGNED NOT NULL,
+    message_id BIGINT UNSIGNED NOT NULL,
+    pinned_by BIGINT UNSIGNED NULL,
+    pinned_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (chat_id, message_id),
+    FOREIGN KEY (chat_id) REFERENCES chats (id) ON DELETE CASCADE,
+    FOREIGN KEY (message_id) REFERENCES messages (id) ON DELETE CASCADE,
+    FOREIGN KEY (pinned_by) REFERENCES users (id) ON DELETE SET NULL
 ) ENGINE=InnoDB;
 
 -- ============================================================================
@@ -269,11 +351,11 @@ CREATE TABLE notifications (
     recipient_id BIGINT UNSIGNED NOT NULL,
     actor_id BIGINT UNSIGNED NULL,                      -- NULL for automated GitHub webhook alerts
     type ENUM(
-        'TASK_ASSIGNED', 
-        'TASK_MOVED', 
-        'GITHUB_PR_LINKED', 
-        'ADMIN_ONBOARDING', 
-        'CHAT_MENTION', 
+        'TASK_ASSIGNED',
+        'TASK_MOVED',
+        'GITHUB_PR_LINKED',
+        'ADMIN_ONBOARDING',
+        'CHAT_MENTION',
         'SYSTEM_ALERT'
     ) NOT NULL,
     title VARCHAR(150) NOT NULL,
@@ -287,6 +369,26 @@ CREATE TABLE notifications (
     FOREIGN KEY (recipient_id) REFERENCES users (id) ON DELETE CASCADE,
     FOREIGN KEY (actor_id) REFERENCES users (id) ON DELETE SET NULL,
     INDEX idx_notifications_stream (recipient_id, is_read, created_at DESC)
+) ENGINE=InnoDB;
+
+-- ============================================================================
+-- 11. ACTIVITY LOG (NEW: Activity Stream, My Activities, Live Activity)
+-- ============================================================================
+DROP TABLE IF EXISTS activity_log;
+CREATE TABLE activity_log (
+    id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+    actor_id BIGINT UNSIGNED NULL,                      -- NULL for system events
+    type ENUM('TASK_UPDATED', 'TASK_ASSIGNED', 'TASK_COMMENTED', 'GITHUB_COMMIT',
+              'PR_COMMENT', 'RESOURCE_ADDED', 'DISCUSSION_CREATED',
+              'PROFILE_UPDATED', 'SYSTEM') NOT NULL,
+    entity_type ENUM('TASK', 'RESOURCE', 'DISCUSSION', 'USER', 'CHAT', 'SYSTEM') NOT NULL,
+    entity_ref VARCHAR(100) NULL,                       -- task_code or public_id
+    summary VARCHAR(255) NOT NULL,                      -- "moved task #15 to Done"
+    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+
+    FOREIGN KEY (actor_id) REFERENCES users (id) ON DELETE SET NULL,
+    INDEX idx_activity_stream (created_at DESC),
+    INDEX idx_activity_actor (actor_id, created_at DESC)
 ) ENGINE=InnoDB;
 
 -- Re-enable relational constraint checks
