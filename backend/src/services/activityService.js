@@ -1,5 +1,5 @@
-import pool from '../config/db.js';
-import safeQuery from '../config/db.js';
+import db from '../config/db.js';
+const{safeQuery,pool}=db;
 /**
  * Activity Aggregation & Stream Service
  * Aggregates task counters, weekly daily trends, and user/team activity logs.
