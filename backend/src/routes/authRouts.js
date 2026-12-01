@@ -12,7 +12,7 @@ import {
   refreshRateLimiter
 } from '../middlewares/rateLimitMiddleware.js';
 
-const router = express.Router();
+const authRouter = express.Router();
 
 /**
  * Developer 2: Authentication Module
@@ -24,9 +24,9 @@ const router = express.Router();
  * POST /api/auth/logout
  */
 
-router.post('/google', loginRateLimiter, googleAuthHandler);
-router.post('/login', loginRateLimiter, loginHandler);
-router.post('/refresh', refreshRateLimiter, refreshHandler);
-router.post('/logout', authenticate, logoutHandler);
+authRouter.post('/google', loginRateLimiter, googleAuthHandler);
+authRouter.post('/login', loginRateLimiter, loginHandler);
+authRouter.post('/refresh', refreshRateLimiter, refreshHandler);
+authRouter.post('/logout', authenticate, logoutHandler);
 
-export default router;
+export default authRouter;

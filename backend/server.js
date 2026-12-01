@@ -2,11 +2,11 @@ import express from 'express';
 import cors from 'cors';
 import helmet from 'helmet';
 import morgan from 'morgan';
-import apiRoutes from './routes/index.js';
+import router from './src/routes/mainRouter.js';
 import errorHandler from './middlewares/errorMiddleware.js';
 import notFoundHandler from './middlewares/notFoundMiddleware.js';
 import cookieParser from 'cookie-parser';
-/**
+/** 
  * Express Application Configuration
  * Central pipeline that mounts security, parsing, logging, routes, and error handling.
  */
