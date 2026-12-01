@@ -1,5 +1,5 @@
-import pool from '../config/db.js';
-import safeQuery from '../config/db.js';
+import db from '../config/db.js';
+const { safeQuery } = db;
 /**
  * Dashboard Aggregation Service
  * Executes high-performance database queries concurrently using Promise.all
@@ -7,12 +7,12 @@ import safeQuery from '../config/db.js';
 export const getDashboardSummary = async (currentUser) => {
   // 1. Concurrent queries execution for maximum performance
   const [
-    [myTaskItems],
-    [myTaskCount],
-    [pulse],
-    [stats],
-    [recentActivities],
-    [adminData]
+    myTaskItems,
+    myTaskCount,
+    pulse,
+    stats,
+    recentActivities,
+    adminData
   ] = await Promise.all([
     // A. My Active Tasks (assigned to current user, not completed)
     safeQuery(
