@@ -8,9 +8,7 @@ import dotenv from 'dotenv';
 // import.meta.dirname gives the directory of the current module.
 // path.resolve() builds an absolute path to the .env file.
 // '../../.env' means go up two directories, then find .env.
-dotenv.config({
-  path: path.resolve(import.meta.dirname, '../../.env')
-});
+dotenv.config();
 
 /**
  * MySQL Connection Pool Configuration.
