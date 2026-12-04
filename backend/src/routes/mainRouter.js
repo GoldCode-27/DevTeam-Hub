@@ -1,7 +1,24 @@
 import express from 'express';
-import authRouter from './authRouts.js';
+import authRouter from './authRoutes.js';
+import userRouter from './userRoutes.js';
+import adminRouter from './adminRoutes.js';
+import activityRouter from './activityRoutes.js';
+import dashboardRouter from './dashboardRoutes.js';
+import fileRouter from './fileRoutes.js';
+import publicRouter from './publicRoutes.js';
+import resourceRouter from './resourceRoutes.js';
+import installRouter from './installRoutes.js';
+
 const router = express.Router();
 
-router.use('/auth', authRouter);
+router.use('/', authRouter);
+router.use('/', userRouter);
+router.use('/', adminRouter);
+router.use('/', activityRouter);
+router.use('/', dashboardRouter);
+router.use('/', publicRouter);
+router.use('/', resourceRouter);
+router.use('/', fileRouter);
+router.use('/', installRouter);
 
 export default router;

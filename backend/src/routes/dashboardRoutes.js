@@ -10,7 +10,7 @@ const router = express.Router();
  * Access: Authenticated Workspace Members & Admins
  */
 // Define the GET route, applying the authentication middleware first, then the dashboard controller
-router.get('/', authenticate, getDashboard);
+router.get('/dashboard', authenticate, getDashboard);
 
 // Export the router to be mounted in the main server file
 export default router;

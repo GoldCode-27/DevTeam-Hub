@@ -11,7 +11,7 @@ const router = express.Router();
  * Access: Authenticated workspace members
  */
 // Define the GET route, applying the authentication middleware first, then the activity controller
-router.get('/', authenticate, getActivities);
+router.get('/activities', authenticate, getActivities);
 
 // Export the router to be mounted in the main server file
 export default router;
