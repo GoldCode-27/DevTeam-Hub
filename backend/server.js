@@ -3,8 +3,8 @@ import cors from 'cors';
 import helmet from 'helmet';
 import morgan from 'morgan';
 import router from './src/routes/mainRouter.js';
-import errorHandler from './middlewares/errorMiddleware.js';
-import notFoundHandler from './middlewares/notFoundMiddleware.js';
+import errorHandler from '../backend/src/middlewares/errorMiddleware.js';
+import notFoundHandler from '../backend/src/middlewares/notFoundMiddleware.js';
 import cookieParser from 'cookie-parser';
 /** 
  * Express Application Configuration
@@ -32,17 +32,26 @@ app.use(express.json());
  * Server Health Check Endpoint
  * Allows monitoring services and developers to verify the server is live and responding.
  */
-app.get('/health', (req, res) => {
-  res.status(200).json({
-    status: 'healthy',
-    timestamp: new Date().toISOString(),
-    uptime_seconds: Math.floor(process.uptime())
-  });
-});
+const StartServer = async () => {
 
-// Central API Routes (All modules prefixed with /api)
-app.use('/api', apiRoutes);
-// app.use('/router')
+  app.listen(process.env.PORT || 8080, () => {
+    console.log(`Server is running on port ${process.env.PORT || 8080}`);
+  });
+
+  app.get('/health', (req, res) => {
+    res.status(200).json({
+      status: 'healthy',
+      timestamp: new Date().toISOString(),
+      uptime_seconds: Math.floor(process.uptime())
+    });
+  });
+
+  // Central API Routes (All modules prefixed with /api)
+  app.use('/api', router);
+};
+
+
+await StartServer();
 
 // 1. 404 Handler: Catches all unmatched routes that slipped past previous endpoints
 app.use(notFoundHandler);
