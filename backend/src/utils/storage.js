@@ -1,8 +1,10 @@
 import { mkdirSync } from "node:fs";
+import dotenv from "dotenv";
 import { unlink } from "node:fs/promises";
 import path from "node:path";
 import crypto from "node:crypto";
 
+dotenv.config();
 // ---------- ቅንብሮች (settings) ----------
 const UPLOAD_ROOT = path.resolve(process.env.UPLOAD_DIR ?? "uploads");
 const TTL_SECONDS = Number(process.env.SIGNED_URL_TTL_SECONDS) || 120;
