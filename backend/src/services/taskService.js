@@ -3,6 +3,7 @@ import db from "../config/db.js";
 /**
  * Helper: Generate next unique task code (e.g. DEV-105)
  */
+
 export const generateTaskCode = async () => {
     const rows = await db.safeQuery(
         'SELECT task_code FROM tasks ORDER BY id DESC LIMIT 1'
