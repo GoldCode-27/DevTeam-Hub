@@ -8,6 +8,7 @@ import fileRouter from './fileRoutes.js';
 import publicRouter from './publicRoutes.js';
 import resourceRouter from './resourceRoutes.js';
 import installRouter from './installRoutes.js';
+import discussionRouter from './discussionRoutes.js';
 
 const router = express.Router();
 
@@ -18,6 +19,7 @@ router.use('/', activityRouter);
 router.use('/', dashboardRouter);
 router.use('/', publicRouter);
 router.use('/', resourceRouter);
+router.use('/', discussionRouter);
 router.use('/', fileRouter);
 router.use('/', installRouter);
 
