@@ -68,3 +68,60 @@ export const createComment = async (req, res, next) => {
     next(error);
   }
 };
+
+export const editComment = async (req, res, next) => {
+  try {
+    const type = req.query.type;
+    if (type !== "discussion" && type !== "task") {
+      throw new AppError(
+        "Comment type must be discussion or task",
+        422,
+        "VALIDATION_ERROR",
+        [{ field: "type", message: 'Must be "discussion" or "task"' }],
+      );
+    }
+
+    const rawId = req.params.id;
+    const commentId = Number(rawId);
+    if (
+      !/^\d+$/.test(rawId) ||
+      !Number.isSafeInteger(commentId) ||
+      commentId < 1
+    ) {
+      throw new AppError("Comment not found", 404, "NOT_FOUND");
+    }
+
+    const body =
+      req.body && typeof req.body === "object" && !Array.isArray(req.body)
+        ? req.body
+        : {};
+    const errors = [];
+    for (const field of Object.keys(body)) {
+      if (field !== "content") {
+        errors.push({ field, message: "Field cannot be updated" });
+      }
+    }
+
+    const content =
+      typeof body.content === "string" ? body.content.trim() : "";
+    if (!content) {
+      errors.push({ field: "content", message: "Content is required" });
+    }
+    if (errors.length) {
+      throw new AppError("Validation failed", 422, "VALIDATION_ERROR", errors);
+    }
+
+    res
+      .status(200)
+      .json(
+        await commentService.editComment({
+          commentId,
+          type,
+          content,
+          authorId: req.user.id,
+        }),
+      );
+  } catch (error) {
+    next(error);
+  }
+};

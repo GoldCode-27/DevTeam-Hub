@@ -172,3 +172,52 @@ export const createComment = async ({
     connection.release();
   }
 };
+
+export const editComment = async ({ commentId, type, content, authorId }) => {
+  const table = type === "discussion" ? "comments" : "task_comments";
+  const connection = await pool.getConnection();
+
+  try {
+    await connection.beginTransaction();
+    const [comments] = await connection.query(
+      `SELECT id, author_id FROM ${table} WHERE id = ? FOR UPDATE`,
+      [commentId],
+    );
+    if (comments.length === 0) {
+      throw new AppError("Comment not found", 404, "NOT_FOUND");
+    }
+    if (String(comments[0].author_id) !== String(authorId)) {
+      throw new AppError(
+        "Only the comment author can edit it",
+        403,
+        "FORBIDDEN",
+      );
+    }
+
+    await connection.query(
+      `UPDATE ${table} SET content = ?, is_edited = TRUE WHERE id = ?`,
+      [content, commentId],
+    );
+    const [updatedComments] = await connection.query(
+      `SELECT id, content, is_edited, updated_at
+         FROM ${table}
+        WHERE id = ?`,
+      [commentId],
+    );
+    await connection.commit();
+
+    const comment = updatedComments[0];
+    return {
+      id: Number(comment.id),
+      type,
+      content: comment.content,
+      is_edited: Boolean(comment.is_edited),
+      updated_at: comment.updated_at,
+    };
+  } catch (error) {
+    await connection.rollback();
+    throw error;
+  } finally {
+    connection.release();
+  }
+};
