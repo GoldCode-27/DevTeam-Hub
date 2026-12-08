@@ -3,6 +3,7 @@ import * as taskService from '../services/taskService.js';
 /**
  * T26: List tasks grouped by status for Kanban Board
  */
+
 export const listTasks = async (req, res, next) => {
     try {
         const filters = {
@@ -21,6 +22,7 @@ export const listTasks = async (req, res, next) => {
 /**
  * T27: Get task detail by code (DEV-101)
  */
+
 export const getTaskDetail = async (req, res, next) => {
     try {
         const task = await taskService.getTaskDetail(req.params.code);
@@ -36,6 +38,7 @@ export const getTaskDetail = async (req, res, next) => {
 /**
  * T28: Create a task
  */
+
 export const createTask = async (req, res, next) => {
     try {
         const userId = req.user ? req.user.id : null;
@@ -52,6 +55,7 @@ export const createTask = async (req, res, next) => {
 /**
  * T29: Update, move or change a task (Fractional Indexing & Subtasks)
  */
+
 export const updateTask = async (req, res, next) => {
     try {
         const updated = await taskService.updateTask(req.params.code, req.body);
@@ -67,6 +71,7 @@ export const updateTask = async (req, res, next) => {
 /**
  * T30: Delete a task
  */
+
 export const deleteTask = async (req, res, next) => {
     try {
         const deleted = await taskService.deleteTask(req.params.code);
