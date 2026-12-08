@@ -32,6 +32,7 @@ export const handleGitHubWebhook = async (payload) => {
     const prUrl = pr.html_url;
 
     // 1. Insert or update into task_github_events table
+    
     await db.safeQuery(`
         INSERT INTO task_github_events (task_id, event_type, external_ref, repository_name, action, title, author_username, url)
         VALUES (?, 'PULL_REQUEST', ?, ?, ?, ?, ?, ?)
