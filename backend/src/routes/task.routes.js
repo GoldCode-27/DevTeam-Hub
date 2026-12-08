@@ -7,6 +7,7 @@ const router = Router();
 // ===========================================================================
 // All task management routes strictly require authentication
 // ===========================================================================
+
 router.use(authenticate);
 
 // T26: List tasks grouped by status for Kanban Board (with filters & search)
