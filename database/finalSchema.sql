@@ -371,6 +371,7 @@ CREATE TABLE notifications (
     INDEX idx_notifications_stream (recipient_id, is_read, created_at DESC)
 ) ENGINE=InnoDB;
 
+
 -- ============================================================================
 -- 11. ACTIVITY LOG (NEW: Activity Stream, My Activities, Live Activity)
 -- ============================================================================
