@@ -125,3 +125,36 @@ export const editComment = async (req, res, next) => {
     next(error);
   }
 };
+
+export const deleteComment = async (req, res, next) => {
+  try {
+    const type = req.query.type;
+    if (type !== "discussion" && type !== "task") {
+      throw new AppError(
+        "Comment type must be discussion or task",
+        422,
+        "VALIDATION_ERROR",
+        [{ field: "type", message: 'Must be "discussion" or "task"' }],
+      );
+    }
+
+    const rawId = req.params.id;
+    const commentId = Number(rawId);
+    if (
+      !/^\d+$/.test(rawId) ||
+      !Number.isSafeInteger(commentId) ||
+      commentId < 1
+    ) {
+      throw new AppError("Comment not found", 404, "NOT_FOUND");
+    }
+
+    await commentService.deleteComment({
+      commentId,
+      type,
+      user: req.user,
+    });
+    res.status(204).end();
+  } catch (error) {
+    next(error);
+  }
+};

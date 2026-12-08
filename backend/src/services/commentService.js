@@ -221,3 +221,37 @@ export const editComment = async ({ commentId, type, content, authorId }) => {
     connection.release();
   }
 };
+
+export const deleteComment = async ({ commentId, type, user }) => {
+  const table = type === "discussion" ? "comments" : "task_comments";
+  const connection = await pool.getConnection();
+
+  try {
+    await connection.beginTransaction();
+    const [comments] = await connection.query(
+      `SELECT id, author_id FROM ${table} WHERE id = ? FOR UPDATE`,
+      [commentId],
+    );
+    if (comments.length === 0) {
+      throw new AppError("Comment not found", 404, "NOT_FOUND");
+    }
+
+    const isAuthor = String(comments[0].author_id) === String(user?.id);
+    const isModerator = user?.permissions?.includes("discussion:moderate");
+    if (!isAuthor && !isModerator) {
+      throw new AppError(
+        "Only the comment author or a moderator can delete it",
+        403,
+        "FORBIDDEN",
+      );
+    }
+
+    await connection.query(`DELETE FROM ${table} WHERE id = ?`, [commentId]);
+    await connection.commit();
+  } catch (error) {
+    await connection.rollback();
+    throw error;
+  } finally {
+    connection.release();
+  }
+};
