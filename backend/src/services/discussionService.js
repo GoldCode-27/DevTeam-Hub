@@ -1,7 +1,91 @@
 import crypto from "node:crypto";
 import db from "../config/db.js";
+import AppError from "../utils/appError.js";
 
 const { pool } = db;
+
+export const getDiscussion = async (publicId) => {
+  const connection = await pool.getConnection();
+
+  try {
+    await connection.beginTransaction();
+    const [updateResult] = await connection.query(
+      "UPDATE discussions SET view_count = view_count + 1 WHERE public_id = ?",
+      [publicId],
+    );
+    if (updateResult.affectedRows === 0) {
+      throw new AppError("Discussion not found", 404, "NOT_FOUND");
+    }
+
+    const [discussionRows] = await connection.query(
+      `SELECT d.id, d.public_id, d.title, d.content, d.is_pinned, d.is_locked,
+              d.view_count, d.created_at, d.updated_at,
+              u.public_id AS author_public_id, u.username AS author_username,
+              u.first_name AS author_first_name, u.last_name AS author_last_name,
+              u.avatar_url AS author_avatar_url
+         FROM discussions d
+         INNER JOIN users u ON u.id = d.author_id
+        WHERE d.public_id = ?`,
+      [publicId],
+    );
+    const [commentRows] = await connection.query(
+      `SELECT c.id, c.parent_id, c.content, c.is_edited, c.created_at, c.updated_at,
+              u.public_id AS author_public_id, u.username AS author_username,
+              u.first_name AS author_first_name, u.last_name AS author_last_name,
+              u.avatar_url AS author_avatar_url
+         FROM comments c
+         INNER JOIN users u ON u.id = c.author_id
+        WHERE c.discussion_id = ?
+        ORDER BY c.created_at ASC, c.id ASC`,
+      [discussionRows[0].id],
+    );
+    await connection.commit();
+
+    const discussion = discussionRows[0];
+    const comments = commentRows.map((comment) => ({
+      id: Number(comment.id),
+      type: "discussion",
+      parent_id:
+        comment.parent_id === null ? null : Number(comment.parent_id),
+      author: {
+        public_id: comment.author_public_id,
+        username: comment.author_username,
+        first_name: comment.author_first_name,
+        last_name: comment.author_last_name,
+        avatar_url: comment.author_avatar_url,
+      },
+      content: comment.content,
+      is_edited: Boolean(comment.is_edited),
+      created_at: comment.created_at,
+      updated_at: comment.updated_at,
+    }));
+
+    return {
+      public_id: discussion.public_id,
+      title: discussion.title,
+      content: discussion.content,
+      author: {
+        public_id: discussion.author_public_id,
+        username: discussion.author_username,
+        first_name: discussion.author_first_name,
+        last_name: discussion.author_last_name,
+        avatar_url: discussion.author_avatar_url,
+      },
+      is_pinned: Boolean(discussion.is_pinned),
+      is_locked: Boolean(discussion.is_locked),
+      view_count: Number(discussion.view_count),
+      comment_count: comments.length,
+      comments,
+      created_at: discussion.created_at,
+      updated_at: discussion.updated_at,
+    };
+  } catch (error) {
+    await connection.rollback();
+    throw error;
+  } finally {
+    connection.release();
+  }
+};
 
 export const createDiscussion = async ({ title, content, authorId }) => {
   const publicId = crypto.randomUUID();

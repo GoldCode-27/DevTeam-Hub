@@ -45,6 +45,14 @@ export const listDiscussions = async (req, res, next) => {
   }
 };
 
+export const getDiscussion = async (req, res, next) => {
+  try {
+    res.status(200).json(await discussionService.getDiscussion(req.params.id));
+  } catch (error) {
+    next(error);
+  }
+};
+
 export const createDiscussion = async (req, res, next) => {
   try {
     const body =
