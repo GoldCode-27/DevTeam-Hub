@@ -290,3 +290,42 @@ export const updateDiscussion = async (publicId, fields, user) => {
     connection.release();
   }
 };
+
+export const deleteDiscussion = async (publicId, user) => {
+  const connection = await pool.getConnection();
+
+  try {
+    await connection.beginTransaction();
+    const [rows] = await connection.query(
+      `SELECT id, author_id
+         FROM discussions
+        WHERE public_id = ?
+        FOR UPDATE`,
+      [publicId],
+    );
+    if (rows.length === 0) {
+      throw new AppError("Discussion not found", 404, "NOT_FOUND");
+    }
+
+    const discussion = rows[0];
+    const isAuthor = String(discussion.author_id) === String(user?.id);
+    const isModerator = user?.permissions?.includes("discussion:moderate");
+    if (!isAuthor && !isModerator) {
+      throw new AppError(
+        "Only the discussion author or a moderator can delete it",
+        403,
+        "FORBIDDEN",
+      );
+    }
+
+    await connection.query("DELETE FROM discussions WHERE id = ?", [
+      discussion.id,
+    ]);
+    await connection.commit();
+  } catch (error) {
+    await connection.rollback();
+    throw error;
+  } finally {
+    connection.release();
+  }
+};

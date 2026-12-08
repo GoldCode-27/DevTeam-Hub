@@ -168,3 +168,12 @@ export const updateDiscussion = async (req, res, next) => {
     next(error);
   }
 };
+
+export const deleteDiscussion = async (req, res, next) => {
+  try {
+    await discussionService.deleteDiscussion(req.params.id, req.user);
+    res.status(204).end();
+  } catch (error) {
+    next(error);
+  }
+};
