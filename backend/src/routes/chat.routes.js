@@ -1,0 +1,17 @@
+import { Router } from 'express';
+import { authenticate } from '../middlewares/authMiddleware.js';
+import * as chatController from '../controllers/chat.controller.js';
+
+/**
+ * Chat Routes (Developer 7)
+ * Mounted at /api/chats in routes/index.js
+ */
+const router = Router();
+
+// Every chat route requires a logged-in user (sets req.user).
+router.use(authenticate);
+
+// T40: List the chats the current user belongs to (sidebar + unread badges)
+router.get('/', chatController.listChats);
+
+export default router;
