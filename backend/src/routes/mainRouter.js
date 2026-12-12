@@ -13,16 +13,16 @@ import commentRouter from './commentRoutes.js';
 
 const router = express.Router();
 
-router.use('/', authRouter);
-router.use('/', userRouter);
-router.use('/', adminRouter);
+router.use('/auth', authRouter);
+router.use('/users', userRouter);
+router.use('/admin', adminRouter);
 router.use('/', activityRouter);
 router.use('/', dashboardRouter);
 router.use('/', publicRouter);
 router.use('/', resourceRouter);
 router.use('/', discussionRouter);
 router.use('/', commentRouter);
-router.use('/', fileRouter);
-router.use('/', installRouter);
+router.use('/files', fileRouter);
+router.use('/install', installRouter);
 
 export default router;

@@ -1,10 +1,11 @@
 import AppError from "../utils/appError.js";
 import * as commentService from "../services/commentService.js";
 
+// function to parse and validate comment input
 const parseComment = (body) => {
   const errors = [];
-  const input =
-    body && typeof body === "object" && !Array.isArray(body) ? body : {};
+  // Ensure body is an object and not an array
+  const input = body && typeof body === "object" && !Array.isArray(body) ? body : {};
   const allowedFields = new Set(["type", "target", "content", "parent_id"]);
 
   for (const field of Object.keys(input)) {
@@ -30,6 +31,7 @@ const parseComment = (body) => {
   }
 
   let parentId = null;
+  // Validate parent_id based on type
   if (type === "discussion" && input.parent_id !== undefined && input.parent_id !== null) {
     if (!Number.isSafeInteger(input.parent_id) || input.parent_id < 1) {
       errors.push({
@@ -57,6 +59,7 @@ const parseComment = (body) => {
   return { type, target, content, parentId };
 };
 
+// function to create comment
 export const createComment = async (req, res, next) => {
   try {
     const comment = await commentService.createComment({

@@ -29,4 +29,5 @@ authRouter.post('/login', loginRateLimiter, loginHandler);
 authRouter.post('/refresh', refreshRateLimiter, refreshHandler);
 authRouter.post('/logout', authenticate, logoutHandler);
 
-export default authRouter;
+export default authRouter; 
+  
