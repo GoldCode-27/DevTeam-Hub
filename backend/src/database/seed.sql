@@ -27,7 +27,8 @@ INSERT INTO permissions (id, slug, module, description) VALUES
 (2, 'task:create', 'TASKS', 'Create new engineering tasks'),
 (3, 'task:update', 'TASKS', 'Update task details and movements'),
 (4, 'task:delete', 'TASKS', 'Delete tasks from board'),
-(5, 'resource:create', 'RESOURCES', 'Upload and create technical assets');
+(5, 'resource:create', 'RESOURCES', 'Upload and create technical assets'),
+(6, 'chat:create_channel', 'CHAT', 'Create chat channels');
 
 -- 2. USERS (With job_title, current_focus, social_links)
 INSERT INTO users (id, public_id, username, email, password_hash, first_name, last_name, job_title, current_focus, status, bio, last_active_at) VALUES
