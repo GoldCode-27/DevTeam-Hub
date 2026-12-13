@@ -14,4 +14,7 @@ router.use(authenticate);
 // T40: List the chats the current user belongs to (sidebar + unread badges)
 router.get('/', chatController.listChats);
 
+// T41: Create a channel or a direct message
+router.post('/', chatController.createChat);
+
 export default router;

@@ -18,3 +18,18 @@ export const listChats = async (req, res, next) => {
     return next(error);
   }
 };
+
+/**
+ * T41: POST /api/chats
+ * Body: { name, type, member_ids }
+ * 201 when a new chat is created.
+ * 200 when the direct message already existed (DMs are never duplicated).
+ */
+export const createChat = async (req, res, next) => {
+  try {
+    const { publicId, created } = await chatService.createChat(req.user, req.body);
+    return res.status(created ? 201 : 200).json({ public_id: publicId });
+  } catch (error) {
+    return next(error);
+  }
+};
