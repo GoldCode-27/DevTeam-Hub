@@ -316,3 +316,246 @@ export const createChat = async (currentUser, payload) => {
   });
   return { publicId, created: true };
 };
+
+/* -------------------------------------------------------------------------- */
+/*  T42: Get chat details                                                      */
+/* -------------------------------------------------------------------------- */
+
+const ALLOWED_INCLUDES = ['pins', 'files'];
+const MAX_PINS = 50;
+const MAX_FILES = 100;
+const MAX_PUBLIC_ID_LENGTH = 36; // chats.public_id is CHAR(36)
+
+// Presence thresholds from the API docs (same rule as userService).
+// Kept here because userService.computePresence is not exported and other
+// developers' files must not be changed.
+const ONLINE_WITHIN_MINUTES = 2;
+const AWAY_WITHIN_MINUTES = 15;
+
+/** The chat, but only if the user is a member (non-members get nothing). */
+const FIND_CHAT_FOR_MEMBER_SQL = `
+  SELECT c.id, c.public_id, c.name, c.type
+    FROM chats c
+   INNER JOIN chat_members cm ON cm.chat_id = c.id AND cm.user_id = ?
+   WHERE c.public_id = ?
+`;
+
+const LIST_CHAT_MEMBERS_SQL = `
+  SELECT u.public_id, u.username, u.first_name, u.last_name,
+         u.avatar_url, u.last_active_at
+    FROM chat_members m
+   INNER JOIN users u ON u.id = m.user_id
+   WHERE m.chat_id = ?
+   ORDER BY u.first_name ASC, u.last_name ASC, u.username ASC
+`;
+
+/** Pinned messages (newest pin first). Deleted messages are not shown. */
+const LIST_CHAT_PINS_SQL = `
+  SELECT msg.id, msg.content, msg.attachment_url, msg.is_edited,
+         msg.deleted_at, msg.created_at,
+         s.public_id  AS sender_public_id,
+         s.username   AS sender_username,
+         s.first_name AS sender_first_name,
+         s.last_name  AS sender_last_name,
+         s.avatar_url AS sender_avatar_url,
+         pb.public_id  AS pinned_by_public_id,
+         pb.username   AS pinned_by_username,
+         pb.first_name AS pinned_by_first_name,
+         pb.last_name  AS pinned_by_last_name,
+         pb.avatar_url AS pinned_by_avatar_url
+    FROM chat_pins p
+   INNER JOIN messages msg ON msg.id = p.message_id
+   INNER JOIN users s ON s.id = msg.sender_id
+    LEFT JOIN users pb ON pb.id = p.pinned_by
+   WHERE p.chat_id = ?
+     AND msg.deleted_at IS NULL
+   ORDER BY p.pinned_at DESC, msg.id DESC
+   LIMIT ${MAX_PINS}
+`;
+
+/** Files shared in the chat (newest first). Deleted messages are not shown. */
+const LIST_CHAT_FILES_SQL = `
+  SELECT msg.id AS message_id, msg.attachment_url,
+         s.public_id  AS sender_public_id,
+         s.username   AS sender_username,
+         s.first_name AS sender_first_name,
+         s.last_name  AS sender_last_name,
+         s.avatar_url AS sender_avatar_url
+    FROM messages msg
+   INNER JOIN users s ON s.id = msg.sender_id
+   WHERE msg.chat_id = ?
+     AND msg.attachment_url IS NOT NULL
+     AND msg.deleted_at IS NULL
+   ORDER BY msg.id DESC
+   LIMIT ${MAX_FILES}
+`;
+
+/** online (<= 2 min), away (<= 15 min), otherwise offline. */
+const computePresence = (lastActiveAt) => {
+  if (!lastActiveAt) return 'offline';
+
+  const minutesAgo = (Date.now() - new Date(lastActiveAt).getTime()) / 60000;
+  if (minutesAgo <= ONLINE_WITHIN_MINUTES) return 'online';
+  if (minutesAgo <= AWAY_WITHIN_MINUTES) return 'away';
+  return 'offline';
+};
+
+const toIsoString = (value) => (value ? new Date(value).toISOString() : null);
+
+/**
+ * Builds the "U" object from the API docs out of columns that share a prefix
+ * (e.g. sender_public_id, sender_username ...). Returns null when absent.
+ */
+const toUserSummary = (row, prefix = '') => {
+  const publicId = row[`${prefix}public_id`];
+  if (!publicId) return null;
+
+  return {
+    public_id: publicId,
+    username: row[`${prefix}username`],
+    first_name: row[`${prefix}first_name`],
+    last_name: row[`${prefix}last_name`],
+    avatar_url: row[`${prefix}avatar_url`] ?? null,
+  };
+};
+
+/** The "MSG" object from the API docs. Reused by the message endpoints. */
+const toMessage = (row, { pinned, reactions }) => {
+  const isDeleted = Boolean(row.deleted_at);
+  return {
+    id: Number(row.id),
+    sender: toUserSummary(row, 'sender_'),
+    content: isDeleted ? null : row.content,
+    attachment_url: row.attachment_url ?? null,
+    is_edited: Boolean(row.is_edited),
+    deleted_at: isDeleted ? toIsoString(row.deleted_at) : null,
+    pinned,
+    reactions,
+    created_at: toIsoString(row.created_at),
+  };
+};
+
+/** Turns ?include=pins,files into ['pins', 'files']. Unknown values are ignored. */
+const parseIncludes = (rawInclude) => {
+  const raw = Array.isArray(rawInclude) ? rawInclude.join(',') : rawInclude;
+  if (typeof raw !== 'string') return [];
+
+  return raw
+    .split(',')
+    .map((value) => value.trim().toLowerCase())
+    .filter((value) => ALLOWED_INCLUDES.includes(value));
+};
+
+const findChatForMember = async (userId, chatPublicId) => {
+  const isValidId =
+    typeof chatPublicId === 'string' &&
+    chatPublicId.length > 0 &&
+    chatPublicId.length <= MAX_PUBLIC_ID_LENGTH;
+  if (!isValidId) return null;
+
+  const rows = await safeQuery(FIND_CHAT_FOR_MEMBER_SQL, [userId, chatPublicId]);
+  return rows.length > 0 ? rows[0] : null;
+};
+
+const listChatMembers = async (chatId) => {
+  const rows = await safeQuery(LIST_CHAT_MEMBERS_SQL, [chatId]);
+  return rows.map((row) => ({
+    ...toUserSummary(row),
+    presence: computePresence(row.last_active_at),
+  }));
+};
+
+/**
+ * Reaction chips for the given messages:
+ * Map<messageId, [{ emoji, count, reacted_by_me }]>
+ */
+const loadReactionsByMessage = async (messageIds, currentUserId) => {
+  const reactionsByMessage = new Map();
+  if (messageIds.length === 0) return reactionsByMessage;
+
+  const placeholders = messageIds.map(() => '?').join(', ');
+  const rows = await safeQuery(
+    `SELECT message_id, emoji,
+            COUNT(*) AS reaction_count,
+            MAX(user_id = ?) AS reacted_by_me
+       FROM message_reactions
+      WHERE message_id IN (${placeholders})
+      GROUP BY message_id, emoji
+      ORDER BY MIN(created_at) ASC`,
+    [currentUserId, ...messageIds],
+  );
+
+  rows.forEach((row) => {
+    const key = Number(row.message_id);
+    if (!reactionsByMessage.has(key)) reactionsByMessage.set(key, []);
+    reactionsByMessage.get(key).push({
+      emoji: row.emoji,
+      count: Number(row.reaction_count),
+      reacted_by_me: Boolean(Number(row.reacted_by_me)),
+    });
+  });
+
+  return reactionsByMessage;
+};
+
+const listChatPins = async (chatId, currentUserId) => {
+  const rows = await safeQuery(LIST_CHAT_PINS_SQL, [chatId]);
+  if (rows.length === 0) return [];
+
+  const reactionsByMessage = await loadReactionsByMessage(
+    rows.map((row) => Number(row.id)),
+    currentUserId,
+  );
+
+  return rows.map((row) => ({
+    message: toMessage(row, {
+      pinned: true,
+      reactions: reactionsByMessage.get(Number(row.id)) || [],
+    }),
+    pinned_by: toUserSummary(row, 'pinned_by_'),
+  }));
+};
+
+const listChatFiles = async (chatId) => {
+  const rows = await safeQuery(LIST_CHAT_FILES_SQL, [chatId]);
+  return rows.map((row) => ({
+    message_id: Number(row.message_id),
+    attachment_url: row.attachment_url,
+    sender: toUserSummary(row, 'sender_'),
+  }));
+};
+
+/**
+ * T42: Chat details.
+ * Only members can see a chat. For everyone else (including unknown ids) the
+ * answer is 404, so the existence of private chats is never revealed.
+ * @param {object} currentUser - req.user
+ * @param {string} chatPublicId - :id from the URL (chats.public_id)
+ * @param {string|string[]} rawInclude - ?include=pins,files
+ */
+export const getChatDetails = async (currentUser, chatPublicId, rawInclude) => {
+  const chat = await findChatForMember(currentUser.id, chatPublicId);
+  if (!chat) {
+    throw new AppError('Chat not found', 404, 'NOT_FOUND');
+  }
+
+  const includes = parseIncludes(rawInclude);
+  const members = await listChatMembers(chat.id);
+
+  const details = {
+    public_id: chat.public_id,
+    name: chat.name,
+    type: chat.type,
+    member_count: members.length,
+    members,
+  };
+
+  if (includes.includes('pins')) {
+    details.pins = await listChatPins(chat.id, currentUser.id);
+  }
+  if (includes.includes('files')) {
+    details.files = await listChatFiles(chat.id);
+  }
+
+  return details;
+};

@@ -17,4 +17,8 @@ router.get('/', chatController.listChats);
 // T41: Create a channel or a direct message
 router.post('/', chatController.createChat);
 
+// T42: Chat details (members, and optionally pins and files)
+// GET /api/chats/:id?include=pins,files
+router.get('/:id', chatController.getChatDetails);
+
 export default router;

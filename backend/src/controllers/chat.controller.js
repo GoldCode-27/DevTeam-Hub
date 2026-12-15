@@ -33,3 +33,21 @@ export const createChat = async (req, res, next) => {
     return next(error);
   }
 };
+
+/**
+ * T42: GET /api/chats/:id?include=pins,files
+ * Returns the chat header and members. `pins` and `files` are added only
+ * when requested through the include query parameter.
+ */
+export const getChatDetails = async (req, res, next) => {
+  try {
+    const chat = await chatService.getChatDetails(
+      req.user,
+      req.params.id,
+      req.query.include,
+    );
+    return res.status(200).json(chat);
+  } catch (error) {
+    return next(error);
+  }
+};
