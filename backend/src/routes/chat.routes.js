@@ -24,4 +24,8 @@ router.get('/:id', chatController.getChatDetails);
 // T43: Rename, add/remove members, mute, mark as read
 router.patch('/:id', chatController.updateChat);
 
+// T44: Message history, newest page first, older pages via before_id
+// GET /api/chats/:id/messages?before_id=1200&limit=50
+router.get('/:id/messages', chatController.listMessages);
+
 export default router;

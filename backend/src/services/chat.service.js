@@ -419,18 +419,22 @@ const toUserSummary = (row, prefix = '') => {
   };
 };
 
-/** The "MSG" object from the API docs. Reused by the message endpoints. */
+/**
+ * The "MSG" object from the API docs. Reused by the message endpoints.
+ * A deleted message keeps its place in the thread but shows no content,
+ * attachment, reactions or pin state.
+ */
 const toMessage = (row, { pinned, reactions }) => {
   const isDeleted = Boolean(row.deleted_at);
   return {
     id: Number(row.id),
     sender: toUserSummary(row, 'sender_'),
     content: isDeleted ? null : row.content,
-    attachment_url: row.attachment_url ?? null,
+    attachment_url: isDeleted ? null : row.attachment_url ?? null,
     is_edited: Boolean(row.is_edited),
     deleted_at: isDeleted ? toIsoString(row.deleted_at) : null,
-    pinned,
-    reactions,
+    pinned: isDeleted ? false : pinned,
+    reactions: isDeleted ? [] : reactions,
     created_at: toIsoString(row.created_at),
   };
 };
@@ -849,4 +853,129 @@ export const updateChat = async (currentUser, chatPublicId, payload) => {
   });
 
   return { success: true };
+};
+
+/* -------------------------------------------------------------------------- */
+/*  T44: List messages                                                         */
+/* -------------------------------------------------------------------------- */
+
+const DEFAULT_MESSAGE_PAGE_SIZE = 50;
+const MAX_MESSAGE_PAGE_SIZE = 100;
+
+/**
+ * One page of messages, newest first, using the (chat_id, id) index.
+ * `fetchLimit` is always a validated whole number, so it is written into the
+ * SQL text: MySQL prepared statements can reject a `LIMIT ?` placeholder.
+ * Params: [chatId] or [chatId, beforeId]
+ */
+const buildListMessagesSql = ({ hasCursor, fetchLimit }) => `
+  SELECT msg.id, msg.content, msg.attachment_url, msg.is_edited,
+         msg.deleted_at, msg.created_at,
+         EXISTS (SELECT 1 FROM chat_pins p WHERE p.message_id = msg.id) AS is_pinned,
+         s.public_id  AS sender_public_id,
+         s.username   AS sender_username,
+         s.first_name AS sender_first_name,
+         s.last_name  AS sender_last_name,
+         s.avatar_url AS sender_avatar_url
+    FROM messages msg
+   INNER JOIN users s ON s.id = msg.sender_id
+   WHERE msg.chat_id = ?
+     ${hasCursor ? 'AND msg.id < ?' : ''}
+   ORDER BY msg.id DESC
+   LIMIT ${fetchLimit}
+`;
+
+/** Query-string values arrive as text; accept only plain whole numbers. */
+const toWholeNumber = (value) =>
+  typeof value === 'string' && /^\d+$/.test(value.trim())
+    ? Number(value.trim())
+    : Number.NaN;
+
+/**
+ * Reads before_id and limit from the query string.
+ * @throws {AppError} 422 VALIDATION_ERROR for invalid values
+ */
+const parseMessagePaging = (query) => {
+  const source = query || {};
+  const details = [];
+  let beforeId;
+  let limit = DEFAULT_MESSAGE_PAGE_SIZE;
+
+  if (source.before_id !== undefined) {
+    const value = toWholeNumber(source.before_id);
+    if (!Number.isSafeInteger(value) || value < 1) {
+      details.push({
+        field: 'before_id',
+        message: 'before_id must be a positive whole number',
+      });
+    } else {
+      beforeId = value;
+    }
+  }
+
+  if (source.limit !== undefined) {
+    const value = toWholeNumber(source.limit);
+    if (!Number.isSafeInteger(value) || value < 1 || value > MAX_MESSAGE_PAGE_SIZE) {
+      details.push({
+        field: 'limit',
+        message: `limit must be between 1 and ${MAX_MESSAGE_PAGE_SIZE}`,
+      });
+    } else {
+      limit = value;
+    }
+  }
+
+  if (details.length > 0) {
+    throw validationError(details);
+  }
+
+  return { beforeId, limit };
+};
+
+/**
+ * T44: Message history of a chat (members only).
+ * Cursor paging: the first call returns the newest messages; to load older
+ * ones the client sends before_id = the smallest message id it already has.
+ * Messages inside a page are ordered oldest to newest, ready to display.
+ * has_more is true when older messages exist.
+ * Deleted messages stay in the thread with content null.
+ * @param {object} currentUser - req.user
+ * @param {string} chatPublicId - :id from the URL
+ * @param {object} query - req.query { before_id, limit }
+ * @returns {Promise<{ messages: Array, has_more: boolean }>}
+ */
+export const listMessages = async (currentUser, chatPublicId, query) => {
+  const { beforeId, limit } = parseMessagePaging(query);
+
+  const chat = await findChatForMember(currentUser.id, chatPublicId);
+  if (!chat) {
+    throw new AppError('Chat not found', 404, 'NOT_FOUND');
+  }
+
+  // Ask for one extra row: if it exists, an older page exists too.
+  const hasCursor = beforeId !== undefined;
+  const rows = await safeQuery(
+    buildListMessagesSql({ hasCursor, fetchLimit: limit + 1 }),
+    hasCursor ? [chat.id, beforeId] : [chat.id],
+  );
+
+  const hasMore = rows.length > limit;
+  const pageRows = hasMore ? rows.slice(0, limit) : rows; // newest first
+
+  const reactionsByMessage = await loadReactionsByMessage(
+    pageRows.map((row) => Number(row.id)),
+    currentUser.id,
+  );
+
+  const messages = pageRows
+    .slice()
+    .reverse() // oldest first inside the page
+    .map((row) =>
+      toMessage(row, {
+        pinned: Boolean(Number(row.is_pinned)),
+        reactions: reactionsByMessage.get(Number(row.id)) || [],
+      }),
+    );
+
+  return { messages, has_more: hasMore };
 };

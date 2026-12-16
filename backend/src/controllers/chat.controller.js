@@ -65,3 +65,17 @@ export const updateChat = async (req, res, next) => {
     return next(error);
   }
 };
+
+/**
+ * T44: GET /api/chats/:id/messages?before_id=1200&limit=50
+ * Returns { messages, has_more }. Without before_id the newest page is
+ * returned; the client scrolls up by sending the smallest id it has.
+ */
+export const listMessages = async (req, res, next) => {
+  try {
+    const page = await chatService.listMessages(req.user, req.params.id, req.query);
+    return res.status(200).json(page);
+  } catch (error) {
+    return next(error);
+  }
+};
