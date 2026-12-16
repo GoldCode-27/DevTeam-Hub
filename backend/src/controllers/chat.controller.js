@@ -99,35 +99,3 @@ export const sendMessage = async (req, res, next) => {
     return next(error);
   }
 };
-
-/**
- * T46: PATCH /api/chats/:id/messages/:mid
- * Body (send only what changes): { content, pinned, reaction: { emoji, op } }
- * Returns the updated message.
- */
-export const updateMessage = async (req, res, next) => {
-  try {
-    const message = await chatService.updateMessage(
-      req.user,
-      req.params.id,
-      req.params.mid,
-      req.body,
-    );
-    return res.status(200).json(message);
-  } catch (error) {
-    return next(error);
-  }
-};
-
-/**
- * T47: DELETE /api/chats/:id/messages/:mid
- * 204 No Content. The message stays in the thread as a deleted row.
- */
-export const deleteMessage = async (req, res, next) => {
-  try {
-    await chatService.deleteMessage(req.user, req.params.id, req.params.mid);
-    return res.status(204).end();
-  } catch (error) {
-    return next(error);
-  }
-};

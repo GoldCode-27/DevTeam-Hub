@@ -39,10 +39,4 @@ router.post(
   chatController.sendMessage,
 );
 
-// T46: Edit own message, pin or unpin, add or remove a reaction
-router.patch('/:id/messages/:mid', chatController.updateMessage);
-
-// T47: Delete own message (soft delete, the thread stays continuous)
-router.delete('/:id/messages/:mid', chatController.deleteMessage);
-
 export default router;
