@@ -21,4 +21,7 @@ router.post('/', chatController.createChat);
 // GET /api/chats/:id?include=pins,files
 router.get('/:id', chatController.getChatDetails);
 
+// T43: Rename, add/remove members, mute, mark as read
+router.patch('/:id', chatController.updateChat);
+
 export default router;

@@ -334,7 +334,7 @@ const AWAY_WITHIN_MINUTES = 15;
 
 /** The chat, but only if the user is a member (non-members get nothing). */
 const FIND_CHAT_FOR_MEMBER_SQL = `
-  SELECT c.id, c.public_id, c.name, c.type
+  SELECT c.id, c.public_id, c.name, c.type, c.created_by
     FROM chats c
    INNER JOIN chat_members cm ON cm.chat_id = c.id AND cm.user_id = ?
    WHERE c.public_id = ?
@@ -558,4 +558,295 @@ export const getChatDetails = async (currentUser, chatPublicId, rawInclude) => {
   }
 
   return details;
+};
+
+/* -------------------------------------------------------------------------- */
+/*  T43: Update a chat or its membership                                       */
+/* -------------------------------------------------------------------------- */
+
+// Chat-level changes (rename, add or remove other members) are limited to the
+// chat creator and administrators. Muting, marking as read and leaving only
+// change the caller's own membership, so every member may do those.
+const CHAT_MANAGE_PERMISSION = 'user:manage';
+
+const LIST_CHAT_MEMBER_IDS_SQL = `
+  SELECT user_id FROM chat_members WHERE chat_id = ?
+`;
+
+const UPDATE_CHAT_NAME_SQL = `UPDATE chats SET name = ? WHERE id = ?`;
+
+const UPDATE_MEMBER_MUTE_SQL = `
+  UPDATE chat_members SET is_muted = ? WHERE chat_id = ? AND user_id = ?
+`;
+
+/**
+ * Moves the read pointer forward only, and never past the newest message of
+ * the chat, so a wrong client value can not hide future messages.
+ * Params: [requestedId, chatId, chatId, userId]
+ */
+const MARK_READ_SQL = `
+  UPDATE chat_members
+     SET last_read_message_id = GREATEST(
+           COALESCE(last_read_message_id, 0),
+           LEAST(?, (SELECT COALESCE(MAX(id), 0) FROM messages WHERE chat_id = ?)))
+   WHERE chat_id = ? AND user_id = ?
+`;
+
+/** Validates a list of user public ids; pushes problems into `details`. */
+const parseUserIdList = (rawValue, field, details) => {
+  if (rawValue === undefined) return [];
+
+  const isValid =
+    Array.isArray(rawValue) &&
+    rawValue.every(
+      (id) =>
+        typeof id === 'string' && id.length > 0 && id.length <= MAX_USER_ID_LENGTH,
+    );
+  if (!isValid) {
+    details.push({ field, message: `${field} must be an array of user ids` });
+    return [];
+  }
+
+  const uniqueIds = [...new Set(rawValue)];
+  if (uniqueIds.length > MAX_MEMBERS_PER_REQUEST) {
+    details.push({
+      field,
+      message: `at most ${MAX_MEMBERS_PER_REQUEST} members per request`,
+    });
+    return [];
+  }
+  return uniqueIds;
+};
+
+/**
+ * Validates the PATCH body. Every field is optional ("send only what changes"),
+ * but at least one must be present.
+ * @throws {AppError} 422 VALIDATION_ERROR with field-level details
+ */
+const validateUpdateChatPayload = (payload) => {
+  const body = payload || {};
+  const details = [];
+
+  let name;
+  if (body.name !== undefined) {
+    const trimmed = typeof body.name === 'string' ? body.name.trim() : '';
+    if (trimmed.length === 0 || trimmed.length > MAX_NAME_LENGTH) {
+      details.push({
+        field: 'name',
+        message: `name must be 1 to ${MAX_NAME_LENGTH} characters`,
+      });
+    } else {
+      name = trimmed;
+    }
+  }
+
+  const addIds = parseUserIdList(body.add_member_ids, 'add_member_ids', details);
+  const removeIds = parseUserIdList(
+    body.remove_member_ids,
+    'remove_member_ids',
+    details,
+  );
+  if (addIds.some((id) => removeIds.includes(id))) {
+    details.push({
+      field: 'remove_member_ids',
+      message: 'A user can not be added and removed in the same request',
+    });
+  }
+
+  let isMuted;
+  if (body.is_muted !== undefined) {
+    if (typeof body.is_muted === 'boolean') {
+      isMuted = body.is_muted;
+    } else {
+      details.push({ field: 'is_muted', message: 'is_muted must be true or false' });
+    }
+  }
+
+  let lastReadMessageId;
+  if (body.last_read_message_id !== undefined) {
+    if (Number.isInteger(body.last_read_message_id) && body.last_read_message_id >= 0) {
+      lastReadMessageId = body.last_read_message_id;
+    } else {
+      details.push({
+        field: 'last_read_message_id',
+        message: 'last_read_message_id must be a whole number (0 or more)',
+      });
+    }
+  }
+
+  const hasAnyField = [
+    body.name,
+    body.add_member_ids,
+    body.remove_member_ids,
+    body.is_muted,
+    body.last_read_message_id,
+  ].some((value) => value !== undefined);
+  if (!hasAnyField) {
+    details.push({ field: 'body', message: 'Send at least one field to change' });
+  }
+
+  if (details.length > 0) {
+    throw validationError(details);
+  }
+
+  return { name, addIds, removeIds, isMuted, lastReadMessageId };
+};
+
+/** Looks up users by public id regardless of status (needed to remove them). */
+const findUsersByPublicIds = async (publicIds) => {
+  if (publicIds.length === 0) return [];
+
+  const placeholders = publicIds.map(() => '?').join(', ');
+  return safeQuery(
+    `SELECT id, public_id, username FROM users WHERE public_id IN (${placeholders})`,
+    publicIds,
+  );
+};
+
+const assertAllUsersExist = (requestedIds, foundUsers, field) => {
+  const foundIds = new Set(foundUsers.map((user) => user.public_id));
+  const missing = requestedIds.filter((id) => !foundIds.has(id));
+
+  if (missing.length > 0) {
+    throw validationError(
+      missing.map((id) => ({ field, message: `Unknown user: ${id}` })),
+    );
+  }
+};
+
+/** Writes every requested change in one transaction (all or nothing). */
+const applyChatUpdates = async ({
+  chat,
+  currentUserId,
+  changes,
+  addUserIds,
+  removeUserIds,
+}) => {
+  const connection = await pool.getConnection();
+  try {
+    await connection.beginTransaction();
+
+    if (changes.name !== undefined) {
+      await connection.execute(UPDATE_CHAT_NAME_SQL, [changes.name, chat.id]);
+    }
+
+    if (changes.isMuted !== undefined) {
+      await connection.execute(UPDATE_MEMBER_MUTE_SQL, [
+        changes.isMuted ? 1 : 0,
+        chat.id,
+        currentUserId,
+      ]);
+    }
+
+    if (changes.lastReadMessageId !== undefined) {
+      await connection.execute(MARK_READ_SQL, [
+        changes.lastReadMessageId,
+        chat.id,
+        chat.id,
+        currentUserId,
+      ]);
+    }
+
+    if (addUserIds.length > 0) {
+      const rowsSql = addUserIds.map(() => '(?, ?)').join(', ');
+      const rowsParams = addUserIds.flatMap((userId) => [chat.id, userId]);
+      // IGNORE: adding someone who is already a member is not an error.
+      await connection.execute(
+        `INSERT IGNORE INTO chat_members (chat_id, user_id) VALUES ${rowsSql}`,
+        rowsParams,
+      );
+    }
+
+    if (removeUserIds.length > 0) {
+      const placeholders = removeUserIds.map(() => '?').join(', ');
+      await connection.execute(
+        `DELETE FROM chat_members WHERE chat_id = ? AND user_id IN (${placeholders})`,
+        [chat.id, ...removeUserIds],
+      );
+    }
+
+    await connection.commit();
+  } catch (error) {
+    await connection.rollback().catch(() => {}); // never hide the original error
+    throw error;
+  } finally {
+    connection.release();
+  }
+};
+
+/**
+ * T43: Update a chat or the caller's membership.
+ *  - name, add_member_ids, remove_member_ids: creator or administrator only
+ *    (a member may always remove only themselves = leave the channel).
+ *  - is_muted, last_read_message_id: any member, own membership only.
+ *  - Direct messages can not be renamed and their members can not change.
+ * @returns {Promise<{ success: true }>}
+ */
+export const updateChat = async (currentUser, chatPublicId, payload) => {
+  const changes = validateUpdateChatPayload(payload);
+
+  const chat = await findChatForMember(currentUser.id, chatPublicId);
+  if (!chat) {
+    throw new AppError('Chat not found', 404, 'NOT_FOUND');
+  }
+
+  const changesStructure =
+    changes.name !== undefined ||
+    changes.addIds.length > 0 ||
+    changes.removeIds.length > 0;
+  if (chat.type === DIRECT_MESSAGE && changesStructure) {
+    throw validationError([
+      {
+        field: 'body',
+        message: 'A direct message can not be renamed and its members can not change',
+      },
+    ]);
+  }
+
+  const addUsers = await findActiveUsersByPublicIds(changes.addIds);
+  assertAllMembersFound(changes.addIds, addUsers);
+
+  const removeUsers = await findUsersByPublicIds(changes.removeIds);
+  assertAllUsersExist(changes.removeIds, removeUsers, 'remove_member_ids');
+
+  // Who may do it?
+  const permissions = currentUser.permissions || [];
+  const canManage =
+    Number(chat.created_by) === Number(currentUser.id) ||
+    permissions.includes(CHAT_MANAGE_PERMISSION);
+  const removesOnlyMyself =
+    removeUsers.length > 0 &&
+    removeUsers.every((user) => Number(user.id) === Number(currentUser.id));
+  const needsManager =
+    changes.name !== undefined ||
+    addUsers.length > 0 ||
+    (removeUsers.length > 0 && !removesOnlyMyself);
+  if (needsManager && !canManage) {
+    throw new AppError(
+      'Only the chat creator or an administrator can rename a chat or change its members',
+      403,
+      'FORBIDDEN',
+    );
+  }
+
+  // A chat must never end up with no members.
+  const currentRows = await safeQuery(LIST_CHAT_MEMBER_IDS_SQL, [chat.id]);
+  const remaining = new Set(currentRows.map((row) => Number(row.user_id)));
+  removeUsers.forEach((user) => remaining.delete(Number(user.id)));
+  addUsers.forEach((user) => remaining.add(Number(user.id)));
+  if (remaining.size === 0) {
+    throw validationError([
+      { field: 'remove_member_ids', message: 'A chat must keep at least one member' },
+    ]);
+  }
+
+  await applyChatUpdates({
+    chat,
+    currentUserId: currentUser.id,
+    changes,
+    addUserIds: addUsers.map((user) => user.id),
+    removeUserIds: removeUsers.map((user) => user.id),
+  });
+
+  return { success: true };
 };

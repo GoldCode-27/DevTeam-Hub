@@ -51,3 +51,17 @@ export const getChatDetails = async (req, res, next) => {
     return next(error);
   }
 };
+
+/**
+ * T43: PATCH /api/chats/:id
+ * Body (send only what changes):
+ *   { name, add_member_ids, remove_member_ids, is_muted, last_read_message_id }
+ */
+export const updateChat = async (req, res, next) => {
+  try {
+    const result = await chatService.updateChat(req.user, req.params.id, req.body);
+    return res.status(200).json(result);
+  } catch (error) {
+    return next(error);
+  }
+};
