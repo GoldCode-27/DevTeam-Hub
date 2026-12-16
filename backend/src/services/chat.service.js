@@ -1,6 +1,8 @@
+import path from 'node:path';
 import { v4 as uuidv4 } from 'uuid';
 import db from '../config/db.js';
 import AppError from '../utils/appError.js';
+import { generateSignedDownloadUrl } from '../utils/storage.js';
 
 /**
  * Chat Service (Developer 7)
@@ -420,6 +422,18 @@ const toUserSummary = (row, prefix = '') => {
 };
 
 /**
+ * Stored attachment value -> link the client can open.
+ * Uploaded files are stored as a relative path (uploads/chat/...) and get a
+ * short-lived signed download link on every read, the same way resources do.
+ * A value that already is an http(s) link is returned unchanged.
+ */
+const toAttachmentUrl = (storedValue) => {
+  if (!storedValue) return null;
+  if (/^https?:\/\//i.test(storedValue)) return storedValue;
+  return generateSignedDownloadUrl(storedValue, path.basename(storedValue));
+};
+
+/**
  * The "MSG" object from the API docs. Reused by the message endpoints.
  * A deleted message keeps its place in the thread but shows no content,
  * attachment, reactions or pin state.
@@ -430,7 +444,7 @@ const toMessage = (row, { pinned, reactions }) => {
     id: Number(row.id),
     sender: toUserSummary(row, 'sender_'),
     content: isDeleted ? null : row.content,
-    attachment_url: isDeleted ? null : row.attachment_url ?? null,
+    attachment_url: isDeleted ? null : toAttachmentUrl(row.attachment_url),
     is_edited: Boolean(row.is_edited),
     deleted_at: isDeleted ? toIsoString(row.deleted_at) : null,
     pinned: isDeleted ? false : pinned,
@@ -524,7 +538,7 @@ const listChatFiles = async (chatId) => {
   const rows = await safeQuery(LIST_CHAT_FILES_SQL, [chatId]);
   return rows.map((row) => ({
     message_id: Number(row.message_id),
-    attachment_url: row.attachment_url,
+    attachment_url: toAttachmentUrl(row.attachment_url),
     sender: toUserSummary(row, 'sender_'),
   }));
 };
@@ -862,13 +876,8 @@ export const updateChat = async (currentUser, chatPublicId, payload) => {
 const DEFAULT_MESSAGE_PAGE_SIZE = 50;
 const MAX_MESSAGE_PAGE_SIZE = 100;
 
-/**
- * One page of messages, newest first, using the (chat_id, id) index.
- * `fetchLimit` is always a validated whole number, so it is written into the
- * SQL text: MySQL prepared statements can reject a `LIMIT ?` placeholder.
- * Params: [chatId] or [chatId, beforeId]
- */
-const buildListMessagesSql = ({ hasCursor, fetchLimit }) => `
+/** One message with its sender and pin state (the "MSG" object source). */
+const MESSAGE_SELECT_SQL = `
   SELECT msg.id, msg.content, msg.attachment_url, msg.is_edited,
          msg.deleted_at, msg.created_at,
          EXISTS (SELECT 1 FROM chat_pins p WHERE p.message_id = msg.id) AS is_pinned,
@@ -879,6 +888,16 @@ const buildListMessagesSql = ({ hasCursor, fetchLimit }) => `
          s.avatar_url AS sender_avatar_url
     FROM messages msg
    INNER JOIN users s ON s.id = msg.sender_id
+`;
+
+/**
+ * One page of messages, newest first, using the (chat_id, id) index.
+ * `fetchLimit` is always a validated whole number, so it is written into the
+ * SQL text: MySQL prepared statements can reject a `LIMIT ?` placeholder.
+ * Params: [chatId] or [chatId, beforeId]
+ */
+const buildListMessagesSql = ({ hasCursor, fetchLimit }) => `
+  ${MESSAGE_SELECT_SQL}
    WHERE msg.chat_id = ?
      ${hasCursor ? 'AND msg.id < ?' : ''}
    ORDER BY msg.id DESC
@@ -978,4 +997,426 @@ export const listMessages = async (currentUser, chatPublicId, query) => {
     );
 
   return { messages, has_more: hasMore };
+};
+
+/* -------------------------------------------------------------------------- */
+/*  T45 to T47: Send, edit (pin, react) and delete messages                    */
+/* -------------------------------------------------------------------------- */
+
+const MAX_MESSAGE_LENGTH = 4000;
+const MAX_MENTIONS_PER_MESSAGE = 20;
+const MAX_PINS_PER_CHAT = 50; // same limit T42 uses when it lists pins
+const MAX_EMOJI_CODE_POINTS = 16;
+const REACTION_OPERATIONS = ['add', 'remove'];
+
+const FIND_MESSAGE_ROW_SQL = `
+  SELECT id, sender_id, content, attachment_url, deleted_at
+    FROM messages
+   WHERE id = ? AND chat_id = ?
+`;
+
+const INSERT_MESSAGE_SQL = `
+  INSERT INTO messages (chat_id, sender_id, content, attachment_url)
+  VALUES (?, ?, ?, ?)
+`;
+
+/** Sending a message means the sender has read everything up to it. */
+const MARK_SENDER_READ_SQL = `
+  UPDATE chat_members
+     SET last_read_message_id = GREATEST(COALESCE(last_read_message_id, 0), ?)
+   WHERE chat_id = ? AND user_id = ?
+`;
+
+const COUNT_PINS_SQL = `
+  SELECT COUNT(*) AS pin_count, MAX(message_id = ?) AS already_pinned
+    FROM chat_pins
+   WHERE chat_id = ?
+`;
+
+const messageNotFound = () => new AppError('Message not found', 404, 'NOT_FOUND');
+
+/** Same relative path format Dev 4 stores for resources. */
+const toStoredPath = (file) =>
+  path.relative(process.cwd(), file.path).replace(/\\/g, '/');
+
+/** :mid from the URL -> positive whole number, or null when it can not exist. */
+const parseMessageId = (rawId) => {
+  const isWholeNumber = typeof rawId === 'string' && /^\d+$/.test(rawId);
+  const value = isWholeNumber ? Number(rawId) : Number.NaN;
+  return Number.isSafeInteger(value) && value > 0 ? value : null;
+};
+
+const findMessageRow = async (chatId, messageId) => {
+  const rows = await safeQuery(FIND_MESSAGE_ROW_SQL, [messageId, chatId]);
+  return rows.length > 0 ? rows[0] : null;
+};
+
+/** The finished "MSG" object for one message, as the given user sees it. */
+const findMessageForViewer = async (chatId, messageId, viewerId) => {
+  const rows = await safeQuery(
+    `${MESSAGE_SELECT_SQL} WHERE msg.id = ? AND msg.chat_id = ?`,
+    [messageId, chatId],
+  );
+  if (rows.length === 0) return null;
+
+  const reactionsByMessage = await loadReactionsByMessage([messageId], viewerId);
+  return toMessage(rows[0], {
+    pinned: Boolean(Number(rows[0].is_pinned)),
+    reactions: reactionsByMessage.get(messageId) || [],
+  });
+};
+
+/** Runs `work(connection)` in one transaction; rolls back if it throws. */
+const withTransaction = async (work) => {
+  const connection = await pool.getConnection();
+  try {
+    await connection.beginTransaction();
+    const result = await work(connection);
+    await connection.commit();
+    return result;
+  } catch (error) {
+    await connection.rollback().catch(() => {}); // never hide the original error
+    throw error;
+  } finally {
+    connection.release();
+  }
+};
+
+/* ------------------------------ T45: send --------------------------------- */
+
+/** "@sara.kim" in the text -> ['sara.kim']. E-mail addresses are ignored. */
+const extractMentionedUsernames = (text) => {
+  const usernames = new Set();
+  const pattern = /(?:^|[^A-Za-z0-9._-])@([A-Za-z0-9][A-Za-z0-9._-]{1,49})/g;
+
+  for (const match of text.matchAll(pattern)) {
+    const username = match[1].replace(/[._-]+$/, '').toLowerCase();
+    if (username.length > 0) usernames.add(username);
+    if (usernames.size >= MAX_MENTIONS_PER_MESSAGE) break;
+  }
+  return [...usernames];
+};
+
+/** Mentioned people who are active members of this chat (never the sender). */
+const findMentionedMembers = async (chatId, usernames, senderId) => {
+  if (usernames.length === 0) return [];
+
+  const placeholders = usernames.map(() => '?').join(', ');
+  return safeQuery(
+    `SELECT u.id, u.username
+       FROM users u
+      INNER JOIN chat_members m ON m.user_id = u.id AND m.chat_id = ?
+      WHERE u.status = 'ACTIVE'
+        AND u.id <> ?
+        AND LOWER(u.username) IN (${placeholders})`,
+    [chatId, senderId, ...usernames],
+  );
+};
+
+/** Text is optional when a file is attached (messages.content is NOT NULL). */
+const validateMessageContent = (rawContent, hasFile) => {
+  if (rawContent !== undefined && rawContent !== null && typeof rawContent !== 'string') {
+    throw validationError([{ field: 'content', message: 'content must be text' }]);
+  }
+
+  const text = (rawContent ?? '').trim();
+  if (text.length > MAX_MESSAGE_LENGTH) {
+    throw validationError([
+      {
+        field: 'content',
+        message: `content must be at most ${MAX_MESSAGE_LENGTH} characters`,
+      },
+    ]);
+  }
+  if (text.length === 0 && !hasFile) {
+    throw validationError([
+      { field: 'content', message: 'Write a message or attach a file' },
+    ]);
+  }
+  return text;
+};
+
+/**
+ * The message, the sender's read pointer and the CHAT_MENTION notifications
+ * are written together: either all of them exist or none.
+ * (Dev 1's createNotification() is not used because its db import does not
+ * match config/db.js yet; the same INSERT is written here.)
+ */
+const insertMessageWithSideEffects = async ({ chat, sender, text, attachment, mentioned }) =>
+  withTransaction(async (connection) => {
+    const [result] = await connection.execute(INSERT_MESSAGE_SQL, [
+      chat.id,
+      sender.id,
+      text,
+      attachment,
+    ]);
+    const messageId = result.insertId;
+
+    await connection.execute(MARK_SENDER_READ_SQL, [messageId, chat.id, sender.id]);
+
+    if (mentioned.length > 0) {
+      const displayName =
+        [sender.first_name, sender.last_name].filter(Boolean).join(' ') ||
+        sender.username;
+      const title = `${displayName} mentioned you in ${chat.name}`.slice(0, 150);
+      const body = (text || 'Shared a file').slice(0, 200);
+      const actionUrl = `/chats/${chat.public_id}`;
+
+      const rowsSql = mentioned.map(() => "(?, ?, 'CHAT_MENTION', ?, ?, ?)").join(', ');
+      const rowsParams = mentioned.flatMap((user) => [
+        user.id,
+        sender.id,
+        title,
+        body,
+        actionUrl,
+      ]);
+      await connection.execute(
+        `INSERT INTO notifications (recipient_id, actor_id, type, title, body, action_url)
+         VALUES ${rowsSql}`,
+        rowsParams,
+      );
+    }
+
+    return messageId;
+  });
+
+/**
+ * T45: Send a message (members only).
+ * @param {object} currentUser - req.user
+ * @param {string} chatPublicId - :id from the URL
+ * @param {{ content?: string, file?: object }} input - text and/or the multer file
+ * @returns {Promise<object>} the new message ("MSG")
+ */
+export const sendMessage = async (currentUser, chatPublicId, { content, file } = {}) => {
+  const text = validateMessageContent(content, Boolean(file));
+
+  const chat = await findChatForMember(currentUser.id, chatPublicId);
+  if (!chat) {
+    throw new AppError('Chat not found', 404, 'NOT_FOUND');
+  }
+
+  const mentioned = await findMentionedMembers(
+    chat.id,
+    extractMentionedUsernames(text),
+    currentUser.id,
+  );
+
+  const messageId = await insertMessageWithSideEffects({
+    chat,
+    sender: currentUser,
+    text,
+    attachment: file ? toStoredPath(file) : null,
+    mentioned,
+  });
+
+  return findMessageForViewer(chat.id, messageId, currentUser.id);
+};
+
+/* ------------------------------ T46: edit --------------------------------- */
+
+/** Reaction emoji: a short text without spaces or control characters. */
+const parseReaction = (rawReaction, details) => {
+  const reaction = rawReaction;
+  const isObject = reaction !== null && typeof reaction === 'object' && !Array.isArray(reaction);
+  if (!isObject) {
+    details.push({
+      field: 'reaction',
+      message: 'reaction must be { emoji, op } with op add or remove',
+    });
+    return undefined;
+  }
+
+  const emoji = typeof reaction.emoji === 'string' ? reaction.emoji.trim() : '';
+  const codePoints = [...emoji].length;
+  const emojiIsValid =
+    codePoints >= 1 &&
+    codePoints <= MAX_EMOJI_CODE_POINTS &&
+    !/[\s\p{Cc}]/u.test(emoji);
+  if (!emojiIsValid) {
+    details.push({
+      field: 'reaction.emoji',
+      message: `emoji must be 1 to ${MAX_EMOJI_CODE_POINTS} characters without spaces`,
+    });
+  }
+  if (!REACTION_OPERATIONS.includes(reaction.op)) {
+    details.push({
+      field: 'reaction.op',
+      message: `op must be one of: ${REACTION_OPERATIONS.join(', ')}`,
+    });
+  }
+
+  return emojiIsValid && REACTION_OPERATIONS.includes(reaction.op)
+    ? { emoji, op: reaction.op }
+    : undefined;
+};
+
+/** Every field is optional ("send only what changes"), one is required. */
+const validateUpdateMessagePayload = (payload) => {
+  const body = payload || {};
+  const details = [];
+
+  let content;
+  if (body.content !== undefined) {
+    if (typeof body.content !== 'string') {
+      details.push({ field: 'content', message: 'content must be text' });
+    } else if (body.content.trim().length > MAX_MESSAGE_LENGTH) {
+      details.push({
+        field: 'content',
+        message: `content must be at most ${MAX_MESSAGE_LENGTH} characters`,
+      });
+    } else {
+      content = body.content.trim();
+    }
+  }
+
+  let pinned;
+  if (body.pinned !== undefined) {
+    if (typeof body.pinned === 'boolean') {
+      pinned = body.pinned;
+    } else {
+      details.push({ field: 'pinned', message: 'pinned must be true or false' });
+    }
+  }
+
+  const reaction =
+    body.reaction === undefined ? undefined : parseReaction(body.reaction, details);
+
+  const hasAnyField = [body.content, body.pinned, body.reaction].some(
+    (value) => value !== undefined,
+  );
+  if (!hasAnyField) {
+    details.push({ field: 'body', message: 'Send at least one field to change' });
+  }
+
+  if (details.length > 0) {
+    throw validationError(details);
+  }
+  return { content, pinned, reaction };
+};
+
+/** A chat can hold only as many pins as T42 can list. */
+const assertPinAllowed = async (chatId, messageId) => {
+  const rows = await safeQuery(COUNT_PINS_SQL, [messageId, chatId]);
+  const alreadyPinned = Boolean(Number(rows[0]?.already_pinned));
+  const pinCount = Number(rows[0]?.pin_count || 0);
+
+  if (!alreadyPinned && pinCount >= MAX_PINS_PER_CHAT) {
+    throw validationError([
+      {
+        field: 'pinned',
+        message: `A chat can have at most ${MAX_PINS_PER_CHAT} pinned messages`,
+      },
+    ]);
+  }
+};
+
+/**
+ * T46: Edit, pin or react (members only).
+ *  - content: only the author may edit; is_edited is set when the text changes.
+ *  - pinned: any member may pin or unpin.
+ *  - reaction: any member adds or removes their own reaction.
+ * All requested changes are written in one transaction.
+ * @returns {Promise<object>} the updated message ("MSG")
+ */
+export const updateMessage = async (currentUser, chatPublicId, rawMessageId, payload) => {
+  const changes = validateUpdateMessagePayload(payload);
+
+  const chat = await findChatForMember(currentUser.id, chatPublicId);
+  if (!chat) {
+    throw new AppError('Chat not found', 404, 'NOT_FOUND');
+  }
+
+  const messageId = parseMessageId(rawMessageId);
+  const message = messageId ? await findMessageRow(chat.id, messageId) : null;
+  if (!message || message.deleted_at) {
+    throw messageNotFound();
+  }
+
+  if (changes.content !== undefined) {
+    if (Number(message.sender_id) !== Number(currentUser.id)) {
+      throw new AppError('You can only edit your own messages', 403, 'FORBIDDEN');
+    }
+    if (changes.content.length === 0 && !message.attachment_url) {
+      throw validationError([
+        { field: 'content', message: 'A message without a file can not be empty' },
+      ]);
+    }
+  }
+  if (changes.pinned === true) {
+    await assertPinAllowed(chat.id, messageId);
+  }
+
+  await withTransaction(async (connection) => {
+    if (changes.content !== undefined && changes.content !== message.content) {
+      await connection.execute(
+        'UPDATE messages SET content = ?, is_edited = TRUE WHERE id = ? AND chat_id = ?',
+        [changes.content, messageId, chat.id],
+      );
+    }
+
+    if (changes.pinned === true) {
+      await connection.execute(
+        'INSERT IGNORE INTO chat_pins (chat_id, message_id, pinned_by) VALUES (?, ?, ?)',
+        [chat.id, messageId, currentUser.id],
+      );
+    } else if (changes.pinned === false) {
+      await connection.execute(
+        'DELETE FROM chat_pins WHERE chat_id = ? AND message_id = ?',
+        [chat.id, messageId],
+      );
+    }
+
+    if (changes.reaction?.op === 'add') {
+      // IGNORE: reacting twice with the same emoji is not an error.
+      await connection.execute(
+        'INSERT IGNORE INTO message_reactions (message_id, user_id, emoji) VALUES (?, ?, ?)',
+        [messageId, currentUser.id, changes.reaction.emoji],
+      );
+    } else if (changes.reaction?.op === 'remove') {
+      await connection.execute(
+        'DELETE FROM message_reactions WHERE message_id = ? AND user_id = ? AND emoji = ?',
+        [messageId, currentUser.id, changes.reaction.emoji],
+      );
+    }
+  });
+
+  return findMessageForViewer(chat.id, messageId, currentUser.id);
+};
+
+/* ----------------------------- T47: delete -------------------------------- */
+
+/**
+ * T47: Delete own message (soft delete: deleted_at is set, the row stays so the
+ * thread keeps its place). The message is also unpinned. Deleting a message
+ * that is already deleted is not an error.
+ * The attached file is kept on disk (the message can not be restored through
+ * the API, but a cleanup job may remove old files later).
+ * @returns {Promise<void>}
+ */
+export const deleteMessage = async (currentUser, chatPublicId, rawMessageId) => {
+  const chat = await findChatForMember(currentUser.id, chatPublicId);
+  if (!chat) {
+    throw new AppError('Chat not found', 404, 'NOT_FOUND');
+  }
+
+  const messageId = parseMessageId(rawMessageId);
+  const message = messageId ? await findMessageRow(chat.id, messageId) : null;
+  if (!message) {
+    throw messageNotFound();
+  }
+  if (Number(message.sender_id) !== Number(currentUser.id)) {
+    throw new AppError('You can only delete your own messages', 403, 'FORBIDDEN');
+  }
+  if (message.deleted_at) return;
+
+  await withTransaction(async (connection) => {
+    await connection.execute(
+      'UPDATE messages SET deleted_at = NOW() WHERE id = ? AND chat_id = ? AND deleted_at IS NULL',
+      [messageId, chat.id],
+    );
+    await connection.execute(
+      'DELETE FROM chat_pins WHERE chat_id = ? AND message_id = ?',
+      [chat.id, messageId],
+    );
+  });
 };
