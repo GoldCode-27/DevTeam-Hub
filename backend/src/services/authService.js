@@ -253,7 +253,7 @@ export const refresh = async ({ refresh_token }, req) => {
       committed = true;
       throw new AppError("Refresh token has expired", 401, "UNAUTHENTICATED");
     }
-
+ 
     if (session.status !== "ACTIVE") {
       throw new AppError(
         "User not found or account is suspended",

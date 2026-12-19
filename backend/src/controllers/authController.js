@@ -49,7 +49,7 @@ export const loginHandler = async (req, res, next) => {
   try {
     const data = await login(
       {
-        login: req.body.login ?? req.body.email ?? req.body.username,
+        login:req.body.email ?? req.body.username,
         password: req.body.password
       },
       req
