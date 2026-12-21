@@ -4,7 +4,6 @@ import userRouter from './userRoutes.js';
 import adminRouter from './adminRoutes.js';
 import activityRouter from './activityRoutes.js';
 import dashboardRouter from './dashboardRoutes.js';
-import fileRouter from './fileRoutes.js';
 import publicRouter from './publicRoutes.js';
 import resourceRouter from './resourceRoutes.js';
 import installRouter from './installRoutes.js';

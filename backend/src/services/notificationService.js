@@ -56,3 +56,61 @@ export const getUserNotifications = async (userId, isRead = null) => {
     notifications
   };
 };
+
+/**
+ * Mark notifications as read and/or sound alert played.
+ * Only updates notifications belonging to the authenticated user.
+ */
+export const markUserNotifications = async ({
+  userId,
+  ids = [],
+  all = false,
+  is_read = true,
+  sound_alert_played = true
+}) => {
+  const updates = [];
+  const values = [];
+
+  if (typeof is_read === "boolean") {
+    updates.push("is_read = ?");
+    values.push(is_read);
+
+    updates.push("read_at = ?");
+    values.push(is_read ? new Date() : null);
+  }
+
+  if (typeof sound_alert_played === "boolean") {
+    updates.push("sound_alert_played = ?");
+    values.push(sound_alert_played);
+  }
+
+  if (updates.length === 0) {
+    throw new Error("No notification fields provided to update");
+  }
+
+  let sql = `UPDATE notifications SET ${updates.join(", ")} WHERE recipient_id = ?`;
+  values.push(userId);
+
+  if (!all) {
+    if (!Array.isArray(ids) || ids.length === 0) {
+      throw new Error("Provide notification IDs or set all to true");
+    }
+
+    sql += ` AND id IN (${ids.map(() => "?").join(", ")})`;
+    values.push(...ids);
+  }
+
+  const result = await safeQuery(sql, values);
+
+  const countRows = await safeQuery(
+    `SELECT COUNT(*) AS unread_count
+     FROM notifications
+     WHERE recipient_id = ? AND is_read = FALSE`,
+    [userId]
+  );
+
+  return {
+    updated: result.affectedRows,
+    unread_count: Number(countRows[0].unread_count)
+  };
+};
