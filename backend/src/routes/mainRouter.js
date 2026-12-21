@@ -25,8 +25,6 @@ router.use('/', discussionRouter);
 router.use('/', commentRouter);
 router.use('/files', fileRouter);
 router.use('/install', installRouter);
-router.use('/', fileRouter);
-router.use('/', installRouter);
 router.use("/", notificationRouter);
 
 export default router;
