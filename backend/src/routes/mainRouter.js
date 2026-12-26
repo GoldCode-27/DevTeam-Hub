@@ -7,6 +7,7 @@ import dashboardRouter from './dashboardRoutes.js';
 import publicRouter from './publicRoutes.js';
 import resourceRouter from './resourceRoutes.js';
 import notificationRouter from "./notificationRoutes.js";
+import messageRoutes from './messageRoutes.js';
 const router = express.Router();
 
 router.use('/', authRouter);
@@ -17,5 +18,6 @@ router.use('/', dashboardRouter);
 router.use('/', publicRouter);
 router.use('/', resourceRouter);
 router.use("/", notificationRouter);
+router.use('/', messageRoutes);
 
 export default router;
