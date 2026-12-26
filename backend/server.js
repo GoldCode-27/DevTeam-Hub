@@ -1,3 +1,4 @@
+import 'dotenv/config';
 import express from 'express';
 import cors from 'cors';
 import helmet from 'helmet';
@@ -5,12 +6,33 @@ import morgan from 'morgan';
 import router from './src/routes/mainRouter.js';
 import errorHandler from '../backend/src/middlewares/errorMiddleware.js';
 import notFoundHandler from '../backend/src/middlewares/notFoundMiddleware.js';
+import { socketAuthMiddleware } from './src/middlewares/socketAuthMiddleware.js';
 import cookieParser from 'cookie-parser';
+import { createServer } from 'node:http';
+import { Server } from 'socket.io';
+import { handlePresence } from './src/sockets/presenceHandler.js';
+import { handleChat } from './src/sockets/chatHandler.js';
 /** 
  * Express Application Configuration
  * Central pipeline that mounts security, parsing, logging, routes, and error handling.
  */
 const app = express();
+const httpServer = createServer(app);
+
+const io = new Server(httpServer, { 
+  cors: {
+    origin: true,
+    credentials: true
+  }
+});
+// Authenticate every Socket.IO client using JWT
+io.use(socketAuthMiddleware)
+// Handle authenticated socket connections
+io.on('connection', (socket) => {
+  console.log(`Socket connected: ${socket.user.username}`);
+
+  handlePresence(io, socket);
+});
 app.use(cookieParser());
 
 // 1. Security Headers: Sets secure HTTP response headers against common web vulnerabilities
@@ -34,7 +56,7 @@ app.use(express.json());
  */
 const StartServer = async () => {
 
-  app.listen(process.env.PORT || 8080, () => {
+  httpServer.listen(process.env.PORT || 8080, () => {
     console.log(`Server is running on port ${process.env.PORT || 8080}`);
   });
 

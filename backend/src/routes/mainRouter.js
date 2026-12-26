@@ -11,6 +11,7 @@ import installRouter from './installRoutes.js';
 import discussionRouter from './discussionRoutes.js';
 import commentRouter from './commentRoutes.js';
 import notificationRouter from "./notificationRoutes.js";
+import messageRoutes from './messageRoutes.js';
 const router = express.Router();
 
 router.use('/auth', authRouter);
@@ -25,5 +26,6 @@ router.use('/', commentRouter);
 router.use('/files', fileRouter);
 router.use('/install', installRouter);
 router.use("/", notificationRouter);
+router.use('/', messageRoutes);
 
 export default router;
