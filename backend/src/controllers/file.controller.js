@@ -34,8 +34,11 @@ export const serveSignedFile = wrap(async (req, res) => {
   // - nosniff: prevents browsers from executing arbitrary scripts inside uploaded HTML/SVG files
   // - no-store: prevents intermediate proxies from caching sensitive binary files
   res.setHeader("X-Content-Type-Options", "nosniff");
-  res.setHeader("Cache-Control", "no-store, private"); 
+  res.setHeader("Cache-Control", "no-store, private");
+
   // 4. Send the file securely as an attachment
   const downloadName = fileData.name || path.basename(fullPath);
   res.download(fullPath, downloadName);
 });
+
+

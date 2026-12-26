@@ -3,11 +3,8 @@ import path from "node:path";
 import db from "../config/db.js";
 import AppError from "../utils/appError.js";
 import { getFileType, deleteLocalFile } from "../utils/storage.js";
-import { logActivity } from "../utils/activityLogger.js";
-import { getPagination } from "../utils/pagination.js"; 
 
-// safeQuery እና poolን ከ db.js እናወጣለን
-const { pool, safeQuery } = db;
+const pool = db.pool;
 
 const APP_URL = (process.env.APP_URL ?? "http://localhost:8080").replace(
   /\/$/,
@@ -39,7 +36,7 @@ async function withTransaction(workUnit) {
       await conn.commit();
       return result;
     } catch (err) {
-      await conn.rollback().catch(() => {}); 
+      await conn.rollback().catch(() => {}); // never hide the original error
       if (err.code === "ER_LOCK_DEADLOCK" && attempt < MAX_ATTEMPTS) {
         await new Promise((resolve) =>
           setTimeout(resolve, 15 * attempt + Math.random() * 25),
@@ -52,26 +49,38 @@ async function withTransaction(workUnit) {
     }
   }
 }
+
 // ===========================================================================
 // Domain Helpers & Data Mappers
 // ===========================================================================
 
 const toBool = (value) =>
   value === true || ["true", "1"].includes(String(value).toLowerCase());
-const resolveBadge = (isPublic, currentBadge) => {
 
+// Public resources always carry PUBLIC. A private one never keeps PUBLIC, but
+// keeps a stricter badge (INTERNAL / RESTRICTED) it already had.
+const resolveBadge = (isPublic, currentBadge) => {
   if (isPublic) return "PUBLIC";
   return currentBadge && currentBadge !== "PUBLIC" ? currentBadge : "INTERNAL";
 };
 
+// Path stored in the database: relative to the project folder, with forward slashes
 const toStoredPath = (file) =>
   path.relative(process.cwd(), file.path).replace(/\\/g, "/");
+
+/**
+ * Normalizes user input into a list of clean tag names.
+ * Duplicates are removed ignoring upper/lower case ("Docs" and "docs" are the same tag);
+ * the first spelling wins.
+ * @param {string[]|string|null|undefined} raw
+ * @returns {string[]}
+ */
 function sanitizeTagNames(raw) {
-  if (!raw) return []; 
+  if (!raw) return [];
   const entries = Array.isArray(raw) ? raw : String(raw).split(",");
   const unique = new Map();
   for (const entry of entries) {
-    const name = String(entry).trim(); 
+    const name = String(entry).trim();
     if (
       name.length > 0 &&
       name.length <= 50 &&
@@ -83,20 +92,26 @@ function sanitizeTagNames(raw) {
   return [...unique.values()];
 }
 
-
+/**
+ * Makes the tags of a resource equal to `tagNames`, inside an existing transaction.
+ *  - missing tags are created with INSERT IGNORE (never fails if another request created
+ *    the same tag a moment earlier); names are inserted in alphabetical order so two
+ *    requests can never wait for each other in a circle
+ *  - only the DIFFERENCE is written: removed tags are deleted by exact key, added tags are
+ *    inserted. (A blanket "DELETE ... WHERE resource_id = ?" locks an empty range for a new
+ *    resource and makes parallel requests deadlock.)
+ */
 async function syncResourceTags(conn, resourceId, tagNames) {
   let wantedIds = [];
-  if (tagNames.length > 0) 
-  {
+  if (tagNames.length > 0) {
     const ordered = [...tagNames].sort((a, b) =>
       a.toLowerCase().localeCompare(b.toLowerCase()),
     );
-    await conn.query(
-      "INSERT IGNORE INTO tags (name, color_hex) VALUES ?",
-      [ordered.map((name) => [name, DEFAULT_TAG_COLOR])], 
-    );
+    await conn.query("INSERT IGNORE INTO tags (name, color_hex) VALUES ?", [
+      ordered.map((name) => [name, DEFAULT_TAG_COLOR]),
+    ]);
     const [tagRows] = await conn.query(
-      "SELECT id FROM tags WHERE name IN (?)", 
+      "SELECT id FROM tags WHERE name IN (?)",
       [tagNames],
     );
     wantedIds = tagRows.map((t) => t.id);
@@ -109,6 +124,7 @@ async function syncResourceTags(conn, resourceId, tagNames) {
   );
   const current = new Set(currentRows.map((row) => row.tag_id));
   const wanted = new Set(wantedIds);
+
   const toRemove = [...current].filter((id) => !wanted.has(id));
   const toAdd = [...wanted].filter((id) => !current.has(id));
 
@@ -126,12 +142,17 @@ async function syncResourceTags(conn, resourceId, tagNames) {
   }
 }
 
-
+/**
+ * Loads the tags of many resources with ONE query.
+ * @param {number[]} resourceIds
+ * @returns {Promise<Map<number, Array<{id: number, name: string, color_hex: string}>>>}
+ */
 async function fetchTagsForResourceBatch(resourceIds) {
   const tagMap = new Map();
-  if (!resourceIds.length) return tagMap; 
+  if (!resourceIds.length) return tagMap;
 
   resourceIds.forEach((id) => tagMap.set(id, []));
+
   const [rows] = await pool.query(
     `SELECT rt.resource_id, t.id, t.name, COALESCE(t.color_hex, '${DEFAULT_TAG_COLOR}') AS color_hex
        FROM resource_tags rt
@@ -156,13 +177,14 @@ const SELECT_RESOURCE = `
     FROM resources r
     LEFT JOIN users u ON r.uploaded_by = u.id`;
 
+// Uploaded files are private: clients get the download endpoint, never the internal disk path.
+// Links keep their external URL.
 const fileUrlFor = (row) =>
-  row.file_type === "LINK" 
+  row.file_type === "LINK"
     ? row.file_url
     : `${APP_URL}/api/resources/${row.public_id}/download`;
-    
 
-
+/** Database row -> API shape (one place, used by list, create and update). */
 function toResourceDto(row, tags = []) {
   return {
     public_id: row.public_id,
@@ -187,17 +209,18 @@ function toResourceDto(row, tags = []) {
   };
 }
 
-
+/** Reads one resource back from the database (so responses always show the real saved data). */
 async function getResourceDto(publicId) {
-  const rows = await safeQuery(
+  const [rows] = await pool.query(
     `${SELECT_RESOURCE} WHERE r.public_id = ? LIMIT 1`,
     [publicId],
   );
-  if (!rows||rows.length === 0)
+  if (rows.length === 0)
     throw new AppError("Resource not found", 404, "NOT_FOUND");
   const tagsByResourceId = await fetchTagsForResourceBatch([rows[0].id]);
   return toResourceDto(rows[0], tagsByResourceId.get(rows[0].id) ?? []);
 }
+
 async function findRow(publicId, conn = pool, { forUpdate = false } = {}) {
   const [rows] = await conn.query(
     `SELECT * FROM resources WHERE public_id = ? LIMIT 1 ${forUpdate ? "FOR UPDATE" : ""}`,
@@ -207,11 +230,12 @@ async function findRow(publicId, conn = pool, { forUpdate = false } = {}) {
     throw new AppError("Resource not found", 404, "NOT_FOUND");
   return rows[0];
 }
-
+//buildListFilters (የፍለጋ ማጣሪያዎችን በብልሃት መገንቢያ)
 
 function buildListFilters({ q, tags, visibility }) {
   const predicates = ["1=1"];
   const params = [];
+
   if (q) {
     const tokens = q
       .replace(/[+\-<>()~*"@]/g, " ")
@@ -230,12 +254,13 @@ function buildListFilters({ q, tags, visibility }) {
       params.push(like, like);
     }
   }
+//visibility ላይ የተመሰረተ ፍለጋ ማጣሪያ
   if (visibility === "public") {
     predicates.push("r.is_public = TRUE");
   } else if (visibility === "private" || visibility === "internal") {
     predicates.push("r.is_public = FALSE");
   }
-  //resource_tags እና tags ላይ የተመሰረተ ፍለጋ ማጣሪያ
+//resource_tags እና tags ላይ የተመሰረተ ፍለጋ ማጣሪያ
   if (tags.length > 0) {
     // any of the selected tags
     predicates.push(`EXISTS (
@@ -250,47 +275,54 @@ function buildListFilters({ q, tags, visibility }) {
 }
 
 // ===========================================================================
-// T20: List Resources (በብሬስ { } ውስጥ ተስተካክሎ የቀረበ)
+// T20: List Resources
 // ===========================================================================
 
 export async function listResources({
   q,
   tags,
   visibility,
-  page,
-  per_page,
+  page = 1,
+  per_page = 20,
 } = {}) {
-  
-  const { page: pageNumber, limit, offset } = getPagination({ page, per_page }, 20, 100);
+  const pageNumber = Math.max(1, parseInt(page, 10) || 1);
+  const pageSize = Math.min(100, Math.max(1, parseInt(per_page, 10) || 20));
+  const offset = (pageNumber - 1) * pageSize;
 
   const search = q ? String(q).trim().slice(0, 100) : "";
+  //የማጣሪያ ህግ መገንቢያ (Filter Generation)
   const { whereClause, params } = buildListFilters({
     q: search,
     tags: sanitizeTagNames(tags),
     visibility,
   });
 
-  
+  // the three independent queries run at the same time
   const [[countRows], [resources], [allAvailableTags]] = await Promise.all([
+    //የመጀመሪያው ጥያቄ (የፋይሎች ብዛት መቁጠሪያ)
     pool.query(
       `SELECT COUNT(r.id) AS total FROM resources r WHERE ${whereClause}`,
       params,
     ),
+    //ሁለተኛው ጥያቄ (ትክክለኛዎቹን ፋይሎች ማምጫ)
     pool.query(
       `${SELECT_RESOURCE}
         WHERE ${whereClause}
         ORDER BY r.created_at DESC, r.id DESC
         LIMIT ? OFFSET ?`,
-      [...params, limit, offset],
+      [...params, pageSize, offset],
     ),
+    //ሶስተኛው ጥያቄ (ሁሉንም የሚገኙ መለያዎችን ማምጫ)
     pool.query("SELECT id, name, color_hex FROM tags ORDER BY name ASC"),
   ]);
+
   const tagsByResourceId = await fetchTagsForResourceBatch(
     resources.map((r) => r.id),
   );
+
   return {
     page: pageNumber,
-    per_page: limit,
+    per_page: pageSize,
     total: countRows[0]?.total ?? 0,
     resources: resources.map((r) =>
       toResourceDto(r, tagsByResourceId.get(r.id) ?? []),
@@ -298,6 +330,7 @@ export async function listResources({
     meta: { tags: allAvailableTags },
   };
 }
+
 // ===========================================================================
 // T21: Add Resource
 // ===========================================================================
@@ -354,14 +387,6 @@ export async function createResource({
         sanitizeTagNames(tags),
       );
     });
-    await logActivity({
-      actorId: user.id,
-      type: "RESOURCE_ADDED",
-      entityType: "RESOURCE",
-      entityRef: publicId,
-      summary: `uploaded resource "${cleanTitle}"`,
-    });
-
   } catch (err) {
     // Compensating action: the transaction failed, so the uploaded file must not stay on disk
     if (file?.path) await deleteLocalFile(file.path);
@@ -443,7 +468,7 @@ export async function deleteResource(publicId) {
   const row = await findRow(publicId);
 
   // One statement is already atomic; resource_tags rows are removed by ON DELETE CASCADE
-  await safeQuery("DELETE FROM resources WHERE id = ?", [row.id]);
+  await pool.query("DELETE FROM resources WHERE id = ?", [row.id]);
 
   // Links have no file on disk
   if (row.file_type !== "LINK") await deleteLocalFile(row.file_url);
@@ -458,7 +483,7 @@ export async function getResourceForDownload(publicId) {
   const row = await findRow(publicId);
 
   // Atomic increment: the database adds 1 itself, so simultaneous downloads are never lost
-  await safeQuery(
+  await pool.query(
     "UPDATE resources SET download_count = download_count + 1 WHERE id = ?",
     [row.id],
   );
@@ -476,12 +501,11 @@ export async function getResourceForDownload(publicId) {
 // Developer 3 (Admin Visibility Matrix) Shared Services
 // ===========================================================================
 
-export async function listResourceVisibility(page, per_page = {}) {
-  const {
-    page: pageNumber,
-    limit: pageSize,
-    offset,
-  } = getPagination({ page, per_page: per_page || perPage }, 20, 100);
+export async function listResourceVisibility({ page = 1, perPage = 20 } = {}) {
+  const pageNumber = Math.max(1, parseInt(page, 10) || 1);
+  const pageSize = Math.min(100, Math.max(1, parseInt(perPage, 10) || 20));
+  const offset = (pageNumber - 1) * pageSize;
+
   const [[items], [countResult]] = await Promise.all([
     pool.query(
       `SELECT public_id AS id, 'resource' AS type, title, description, is_public, updated_at
@@ -490,6 +514,7 @@ export async function listResourceVisibility(page, per_page = {}) {
     ),
     pool.query("SELECT COUNT(*) AS total FROM resources"),
   ]);
+
   return {
     page: pageNumber,
     total: countResult[0]?.total ?? 0,

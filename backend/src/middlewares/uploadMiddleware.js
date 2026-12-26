@@ -50,7 +50,7 @@ export const uploadResourceFile = multer({
   },
   fileFilter: (req, file, cb) => {
     // Accepts all file types as per Dev 4 specification
-    cb(null,true);
+    cb(null, true);
   },
 });
 
@@ -74,3 +74,4 @@ export const handleUploadError = (err, req, res, next) => {
   }
   next(err);
 };
+
